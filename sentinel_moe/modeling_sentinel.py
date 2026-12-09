@@ -1,0 +1,748 @@
+"""HuggingFace PreTrainedModel implementations for SentinelLooped-MoE LMs and Data Curators.
+
+Includes:
+  - SentinelForCausalLM: Recurrent-depth Mixture-of-Experts causal language model
+      (RMSNorm, QK-Norm, V-Res, Headwise Gated Attention, ReLU^2, Aux-Loss-Free MoE,
+      Prelude -> Looped Core x K -> Coda with learned x0 input injection).
+  - SentinelCuratorModel: Causal multi-axis document scorer built directly on a
+      SentinelLooped-MoE backbone with dropped lm_head and concat[masked_mean, last_nonpad]
+      regression head, supporting variable test-time depth (K=1 fast stage-1 filter, K=3 stage-2).
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Optional, Sequence, Tuple, Union
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import PreTrainedModel
+from transformers.modeling_outputs import CausalLMOutputWithPast
+
+try:
+    from .configuration_sentinel import SentinelConfig, SentinelCuratorConfig
+except ImportError:
+    from configuration_sentinel import SentinelConfig, SentinelCuratorConfig
+
+
+_BEGIN_DOC_RE = re.compile(r"\\begin\{document\}", re.IGNORECASE)
+_ABSTRACT_RE = re.compile(r"\\begin\{abstract\}", re.IGNORECASE)
+
+
+def strip_latex_preamble(text: str) -> str:
+    """Strip LaTeX preambles (\\documentclass ... \\begin{document}) before scoring.
+
+    Prevents macro-heavy arXiv source preambles from consuming the curator's character budget.
+    """
+    if "\\documentclass" not in text[:1500] and "\\usepackage" not in text[:1500]:
+        return text
+    m = _ABSTRACT_RE.search(text)
+    if m is not None and m.start() < 25000:
+        return text[m.start():].lstrip()
+    m = _BEGIN_DOC_RE.search(text)
+    if m is not None and m.start() < 25000:
+        return text[m.end():].lstrip()
+    return text
+
+
+def _relu2_safe(h: torch.Tensor) -> torch.Tensor:
+    """Compute ReLU^2 safely in fp32 when running under fp16 (prevents Volta/Turing overflow)."""
+    if h.dtype == torch.float16:
+        return F.relu(h.float()).square().to(torch.float16)
+    return F.relu(h).square()
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        xf = x.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (xf * inv).to(orig_dtype) * self.weight
+
+
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    d2 = x.shape[-1] // 2
+    x1, x2 = x[..., :d2], x[..., d2:]
+    out1 = x1 * cos - x2 * sin
+    out2 = x2 * cos + x1 * sin
+    return torch.cat([out1, out2], dim=-1)
+
+
+class LazyRoPE(nn.Module):
+    """Device- and dtype-safe RoPE cache (immune to meta-device load NaNs)."""
+
+    def __init__(self, head_dim: int, theta: float = 10000.0):
+        super().__init__()
+        self.head_dim = head_dim
+        self.theta = theta
+        self._cache: dict[tuple[torch.device, torch.dtype, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def get(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        cap = max(128, ((seq_len + 127) // 128) * 128)
+        key = (device, dtype, cap)
+        if key not in self._cache:
+            inv_freq = 1.0 / (
+                self.theta ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim)
+            )
+            t = torch.arange(cap, device=device, dtype=torch.float32)
+            freqs = torch.outer(t, inv_freq)
+            cos = freqs.cos().to(dtype)[None, None, :, :]
+            sin = freqs.sin().to(dtype)[None, None, :, :]
+            self._cache[key] = (cos, sin)
+        cos, sin = self._cache[key]
+        return cos[:, :, :seq_len, :], sin[:, :, :seq_len, :]
+
+
+class SentinelAttention(nn.Module):
+    def __init__(self, config: SentinelConfig, is_first_layer: bool = False):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.num_attention_heads
+        self.num_kv_heads = config.num_key_value_heads
+        self.head_dim = self.hidden_size // self.num_heads
+        self.kv_rep = self.num_heads // self.num_kv_heads
+        self.is_first_layer = bool(is_first_layer)
+        self.use_qk_norm = config.use_qk_norm
+        self.use_v_res = config.use_v_res
+        self.use_headwise_gate = config.use_headwise_gate
+
+        self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
+
+        if self.use_qk_norm:
+            self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        if self.use_headwise_gate:
+            self.head_gate = nn.Linear(self.hidden_size, self.num_heads, bias=True)
+        if self.use_v_res and not self.is_first_layer:
+            self.v_res_logits = nn.Parameter(torch.zeros(config.max_loops))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        v0: Optional[torch.Tensor],
+        loop_idx: int = 0,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        B, T, _ = x.shape
+        q = self.q_proj(x).view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.use_qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        q = _apply_rope(q, cos, sin)
+        k = _apply_rope(k, cos, sin)
+
+        if self.is_first_layer:
+            v0_out = v
+        else:
+            v0_out = v0
+            if self.use_v_res and v0 is not None:
+                lam = torch.sigmoid(self.v_res_logits[loop_idx]).to(v.dtype)
+                v = (1.0 - lam) * v + lam * v0
+
+        if self.kv_rep > 1:
+            k_attn = k.repeat_interleave(self.kv_rep, dim=1)
+            v_attn = v.repeat_interleave(self.kv_rep, dim=1)
+        else:
+            k_attn = k
+            v_attn = v
+
+        y = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+
+        if self.use_headwise_gate:
+            gate = torch.sigmoid(self.head_gate(x)).transpose(1, 2).unsqueeze(-1).to(y.dtype)
+            y = y * gate
+
+        y = y.transpose(1, 2).contiguous().view(B, T, self.hidden_size)
+        return self.o_proj(y), v0_out
+
+
+class SentinelMLP(nn.Module):
+    """Iso-parameter ReLU^2 2-matrix MLP (pairs cleanly with Muon NS-5)."""
+
+    def __init__(self, config: SentinelConfig):
+        super().__init__()
+        self.w_up = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.w_down = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.act_type = config.mlp_act
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.w_up(x)
+        h = _relu2_safe(h) if self.act_type == "relu2" else F.gelu(h)
+        return self.w_down(h)
+
+
+class SentinelMoE(nn.Module):
+    """Fine-grained Aux-Loss-Free MoE FFN.
+
+    Combines 1 always-active shared ReLU^2 expert with E fine-grained routed ReLU^2 experts
+    selected via sigmoid scoring + non-gradient dynamic load-balancing bias `expert_bias`.
+    Uses `torch._grouped_mm` in bf16 on SM >= 80 GPUs with an exact sorted-slice fallback
+    for float32, fp16, older GPUs, and CPU.
+    """
+
+    def __init__(self, config: SentinelConfig):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.num_experts = config.num_experts
+        self.top_k = config.num_experts_per_tok
+        self.moe_inter = config.moe_intermediate_size
+        self.shared_inter = config.shared_intermediate_size
+        self.bias_lr = config.moe_bias_lr
+        self.act_type = config.mlp_act
+
+        self.router = nn.Linear(self.hidden_size, self.num_experts, bias=False)
+        self.experts_w_up = nn.Parameter(torch.empty(self.num_experts, self.hidden_size, self.moe_inter))
+        self.experts_w_down = nn.Parameter(torch.empty(self.num_experts, self.moe_inter, self.hidden_size))
+        if self.shared_inter > 0:
+            self.shared_w_up = nn.Linear(self.hidden_size, self.shared_inter, bias=False)
+            self.shared_w_down = nn.Linear(self.shared_inter, self.hidden_size, bias=False)
+        else:
+            self.shared_w_up = None
+            self.shared_w_down = None
+
+        self.expert_bias = nn.Parameter(torch.zeros(self.num_experts, dtype=torch.float32), requires_grad=False)
+        self.register_buffer("expert_load", torch.zeros(self.num_experts, dtype=torch.float32), persistent=False)
+
+    def _act(self, h: torch.Tensor) -> torch.Tensor:
+        if self.act_type == "relu2":
+            return _relu2_safe(h)
+        return F.gelu(h)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        N = B * T
+        x_flat = x.reshape(N, D)
+
+        if self.shared_w_up is not None and self.shared_w_down is not None:
+            shared_out = self.shared_w_down(self._act(self.shared_w_up(x_flat)))
+        else:
+            shared_out = None
+
+        router_logits = self.router(x_flat).float()
+        scores = torch.sigmoid(router_logits)
+        biased_scores = scores + self.expert_bias.detach().unsqueeze(0)
+        _, topk_idx = torch.topk(biased_scores, k=self.top_k, dim=-1)
+        topk_scores = scores.gather(-1, topk_idx)
+        topk_weights = (topk_scores / (topk_scores.sum(dim=-1, keepdim=True) + 1e-6)).to(x.dtype)
+
+        flat_e = topk_idx.reshape(-1)
+        order = torch.argsort(flat_e, stable=False)
+        sorted_e = flat_e[order]
+        tok_idx = order // self.top_k
+        counts = torch.bincount(sorted_e, minlength=self.num_experts)
+
+        if self.training:
+            with torch.no_grad():
+                self.expert_load.add_(counts.to(torch.float32))
+
+        x_sorted = x_flat[tok_idx]
+        w_sorted = topk_weights.reshape(-1)[order].unsqueeze(-1)
+
+        in_bf16 = (x.dtype == torch.bfloat16) or (
+            torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        )
+        use_grouped = (
+            hasattr(torch, "_grouped_mm")
+            and x.is_cuda
+            and in_bf16
+            and torch.cuda.get_device_capability(x.device)[0] >= 8
+        )
+
+        if use_grouped:
+            offs = counts.cumsum(0, dtype=torch.int32)
+            h = self._act(
+                torch._grouped_mm(x_sorted.to(torch.bfloat16), self.experts_w_up.to(torch.bfloat16), offs=offs)
+            ).to(torch.bfloat16)
+            y_sorted = torch._grouped_mm(h, self.experts_w_down.to(torch.bfloat16), offs=offs)
+        else:
+            counts_list = counts.tolist()
+            y_chunks = []
+            pos = 0
+            w_up = self.experts_w_up.to(x.dtype)
+            w_dn = self.experts_w_down.to(x.dtype)
+            for e, c in enumerate(counts_list):
+                if c == 0:
+                    continue
+                xc = x_sorted[pos : pos + c]
+                hc = self._act(xc @ w_up[e])
+                y_chunks.append(hc @ w_dn[e])
+                pos += c
+            y_sorted = torch.cat(y_chunks, dim=0) if y_chunks else x_sorted.new_empty((0, D))
+
+        routed_out = torch.zeros_like(x_flat)
+        routed_out.index_add_(0, tok_idx, (y_sorted * w_sorted).to(routed_out.dtype))
+
+        out = routed_out if shared_out is None else (shared_out + routed_out)
+        return out.view(B, T, D)
+
+
+class SentinelBlock(nn.Module):
+    def __init__(self, config: SentinelConfig, is_first_layer: bool = False, use_moe: bool = False):
+        super().__init__()
+        self.norm1 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attn = SentinelAttention(config, is_first_layer=is_first_layer)
+        self.norm2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mlp: nn.Module = SentinelMoE(config) if use_moe else SentinelMLP(config)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        v0: Optional[torch.Tensor],
+        loop_idx: int = 0,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        attn_out, v0_out = self.attn(self.norm1(x), cos, sin, v0, loop_idx=loop_idx)
+        x = x + attn_out
+        x = x + self.mlp(self.norm2(x))
+        return x, v0_out
+
+
+class SentinelForCausalLM(PreTrainedModel):
+    """SentinelLooped-MoE Causal Language Model."""
+
+    config_class = SentinelConfig
+    base_model_prefix = "model"
+    supports_gradient_checkpointing = False
+
+    def __init__(self, config: SentinelConfig):
+        super().__init__(config)
+        self.config = config
+        self._tied_weights_keys = {"lm_head.weight": "embed_tokens.weight"} if config.tie_word_embeddings else {}
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.rope = LazyRoPE(config.hidden_size // config.num_attention_heads, theta=config.rope_theta)
+
+        has_moe = config.num_experts > 0
+        self.is_looped = config.num_loops > 1
+        if self.is_looped:
+            n_pre = config.num_prelude_layers
+            n_coda = config.num_coda_layers
+            n_core = config.num_hidden_layers - n_pre - n_coda
+            assert n_pre >= 1 and n_core >= 1 and n_coda >= 1, (
+                f"Invalid looped partition: total={config.num_hidden_layers}, pre={n_pre}, core={n_core}, coda={n_coda}"
+            )
+            pre_moe = has_moe and config.moe_in_prelude_coda
+            self.prelude = nn.ModuleList(
+                [SentinelBlock(config, is_first_layer=(i == 0), use_moe=pre_moe) for i in range(n_pre)]
+            )
+            self.core = nn.ModuleList(
+                [SentinelBlock(config, is_first_layer=False, use_moe=has_moe) for _ in range(n_core)]
+            )
+            self.coda = nn.ModuleList(
+                [SentinelBlock(config, is_first_layer=False, use_moe=pre_moe) for _ in range(n_coda)]
+            )
+            self.loop_emb = nn.Embedding(config.max_loops, config.hidden_size)
+            self.inject_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.inject_logits = nn.Parameter(torch.zeros(config.max_loops))
+        else:
+            n_pre = config.num_prelude_layers
+            n_coda = config.num_coda_layers
+            # Respect dense prelude/coda boundaries when configured for K=1 MoE controls
+            use_boundaries = has_moe and (n_pre > 0 or n_coda > 0) and not config.moe_in_prelude_coda
+            self.layers = nn.ModuleList(
+                [
+                    SentinelBlock(
+                        config,
+                        is_first_layer=(i == 0),
+                        use_moe=(
+                            (n_pre <= i < config.num_hidden_layers - n_coda)
+                            if use_boundaries
+                            else (has_moe and i > 0)
+                        ),
+                    )
+                    for i in range(config.num_hidden_layers)
+                ]
+            )
+
+        self.final_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+        self.post_init()
+        if config.tie_word_embeddings:
+            self.tie_weights()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.embed_tokens
+
+    def set_input_embeddings(self, value: nn.Module) -> None:
+        self.embed_tokens = value
+
+    def get_output_embeddings(self) -> nn.Module:
+        return self.lm_head
+
+    def set_output_embeddings(self, new_embeddings: nn.Module) -> None:
+        self.lm_head = new_embeddings
+
+    def tie_weights(self, **kwargs) -> None:
+        if self.config.tie_word_embeddings and hasattr(self, "lm_head"):
+            self.lm_head.weight = self.embed_tokens.weight
+
+    def _init_weights(self, module: nn.Module) -> None:
+        std = self.config.initializer_range
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+            if module.bias is not None:
+                nn.init.constant_(module.bias, 1.0)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+        elif isinstance(module, SentinelMoE):
+            nn.init.normal_(module.experts_w_up, mean=0.0, std=std)
+            nn.init.normal_(module.experts_w_down, mean=0.0, std=std)
+
+    @torch.no_grad()
+    def reset_moe_loads(self) -> None:
+        for m in self.modules():
+            if isinstance(m, SentinelMoE):
+                m.expert_load.zero_()
+
+    @torch.no_grad()
+    def update_moe_biases(self) -> tuple[float, float]:
+        """Aux-loss-free expert load-balancing bias update; returns (max/mean, min/mean)."""
+        max_ratios, min_ratios = [], []
+        for m in self.modules():
+            if isinstance(m, SentinelMoE):
+                tot = float(m.expert_load.sum().item())
+                if tot > 0.0:
+                    mean_l = m.expert_load.mean()
+                    m.expert_bias.add_(m.bias_lr * torch.sign(mean_l - m.expert_load))
+                    max_ratios.append(float((m.expert_load.max() / (mean_l + 1e-6)).item()))
+                    min_ratios.append(float((m.expert_load.min() / (mean_l + 1e-6)).item()))
+                    m.expert_load.zero_()
+        if not max_ratios:
+            return 1.0, 1.0
+        return float(sum(max_ratios) / len(max_ratios)), float(sum(min_ratios) / len(min_ratios))
+
+    def encode_hidden(self, input_ids: torch.LongTensor, num_loops: Optional[int] = None) -> torch.Tensor:
+        """Run backbone through final_norm without projecting through lm_head."""
+        _, T = input_ids.shape
+        x = self.embed_tokens(input_ids)
+        cos, sin = self.rope.get(T, x.device, x.dtype)
+        v0: Optional[torch.Tensor] = None
+
+        if not self.is_looped:
+            for blk in self.layers:
+                x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+            return self.final_norm(x)
+
+        K = int(num_loops) if num_loops is not None else int(self.config.num_loops)
+        K = max(1, min(K, self.config.max_loops))
+        for blk in self.prelude:
+            x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+        x0 = x
+        clamp_idx = self.config.loop_clamp_idx
+        h = x0
+        for k in range(K):
+            k_idx = min(k, clamp_idx) if clamp_idx is not None else k
+            step_vec = self.loop_emb.weight[k_idx].to(h.dtype).view(1, 1, -1)
+            if k == 0:
+                h = h + step_vec
+            else:
+                alpha = torch.sigmoid(self.inject_logits[k_idx]).to(h.dtype)
+                h = self.inject_norm(h + alpha * x0) + step_vec
+            for blk in self.core:
+                h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx)
+        for blk in self.coda:
+            h, v0 = blk(h, cos, sin, v0, loop_idx=0)
+        return self.final_norm(h)
+
+    def _run_coda_logits(
+        self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, v0: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        for blk in self.coda:
+            h, v0 = blk(h, cos, sin, v0, loop_idx=0)
+        return self.lm_head(self.final_norm(h))
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        labels: Optional[torch.LongTensor] = None,
+        use_cache: Optional[bool] = None,
+        num_loops: Optional[int] = None,
+        num_loops_override: Optional[int] = None,
+        aux_loop_idx: int = -1,
+        **kwargs,
+    ) -> Union[Tuple, CausalLMOutputWithPast]:
+        _, T = input_ids.shape
+        x = self.embed_tokens(input_ids)
+        cos, sin = self.rope.get(T, x.device, x.dtype)
+
+        aux_logits: Optional[torch.Tensor] = None
+        v0: Optional[torch.Tensor] = None
+        req_loops = num_loops if num_loops is not None else num_loops_override
+
+        if not self.is_looped:
+            for blk in self.layers:
+                x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+            logits = self.lm_head(self.final_norm(x))
+        else:
+            K = int(req_loops) if req_loops is not None else int(self.config.num_loops)
+            K = max(1, min(K, self.config.max_loops))
+            for blk in self.prelude:
+                x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+            x0 = x
+
+            eff_aux = (
+                aux_loop_idx
+                if (self.training and labels is not None and K > 1 and self.config.aux_loop_weight > 0.0)
+                else -1
+            )
+
+            clamp_idx = self.config.loop_clamp_idx
+            h = x0
+            for k in range(K):
+                k_idx = min(k, clamp_idx) if clamp_idx is not None else k
+                step_vec = self.loop_emb.weight[k_idx].to(h.dtype).view(1, 1, -1)
+                if k == 0:
+                    h = h + step_vec
+                else:
+                    alpha = torch.sigmoid(self.inject_logits[k_idx]).to(h.dtype)
+                    h = self.inject_norm(h + alpha * x0) + step_vec
+                for blk in self.core:
+                    h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx)
+                if k == eff_aux:
+                    aux_logits = self._run_coda_logits(h, cos, sin, v0)
+
+            logits = self._run_coda_logits(h, cos, sin, v0)
+
+        loss = None
+        if labels is not None:
+            shift_logits = logits[:, :-1, :].contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            loss_main = F.cross_entropy(
+                shift_logits.view(-1, self.config.vocab_size),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+            if aux_logits is not None:
+                shift_aux = aux_logits[:, :-1, :].contiguous()
+                loss_aux = F.cross_entropy(
+                    shift_aux.view(-1, self.config.vocab_size),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                )
+                w = float(self.config.aux_loop_weight)
+                loss = (1.0 - w) * loss_main + w * loss_aux
+            else:
+                loss = loss_main
+
+        return CausalLMOutputWithPast(loss=loss, logits=logits)
+
+    @torch.no_grad()
+    def generate_text(
+        self,
+        input_ids: torch.LongTensor,
+        max_new_tokens: int = 96,
+        temperature: float = 0.0,
+        top_p: float = 0.9,
+        eos_token_id: Optional[int] = None,
+        num_loops: Optional[int] = None,
+    ) -> torch.LongTensor:
+        """Simple self-contained autoregressive sampler supporting variable test-time depth K."""
+        ids = input_ids
+        eos = self.config.eos_token_id if eos_token_id is None else eos_token_id
+        max_ctx = self.config.max_position_embeddings
+        for _ in range(max_new_tokens):
+            ctx = ids[:, -max_ctx:]
+            logits = self(input_ids=ctx, num_loops=num_loops).logits[:, -1, :]
+            if temperature <= 0.0:
+                nxt = logits.argmax(dim=-1, keepdim=True)
+            else:
+                probs = F.softmax(logits.float() / temperature, dim=-1)
+                if 0.0 < top_p < 1.0:
+                    sorted_probs, sorted_idx = torch.sort(probs, descending=True)
+                    cum = sorted_probs.cumsum(dim=-1)
+                    mask = (cum - sorted_probs) > top_p
+                    sorted_probs[mask] = 0.0
+                    sorted_probs.div_(sorted_probs.sum(dim=-1, keepdim=True).clamp(min=1e-8))
+                    nxt = sorted_idx.gather(-1, torch.multinomial(sorted_probs, 1))
+                else:
+                    nxt = torch.multinomial(probs, 1)
+            ids = torch.cat([ids, nxt], dim=1)
+            if eos is not None and ids.shape[0] == 1 and int(nxt.item()) == int(eos):
+                break
+        return ids
+
+
+class SentinelCuratorModel(PreTrainedModel):
+    """Multi-axis C1 document quality scorer built on a SentinelLooped-MoE backbone.
+
+    Drops `lm_head` completely (zero 50K-vocab matmul), keeps causal attention (zero right-pad leakage),
+    and pools `concat[masked_mean, last_nonpad]` through a lightweight 2-layer MLP regression head.
+    Supports variable test-time depth `num_loops=1` (fast Stage-1 filter) or `num_loops=3` (full accuracy).
+    """
+
+    config_class = SentinelCuratorConfig
+    base_model_prefix = "backbone"
+    supports_gradient_checkpointing = False
+
+    def __init__(self, config: SentinelCuratorConfig):
+        super().__init__(config)
+        self.config = config
+        backbone_cfg = SentinelConfig(
+            vocab_size=config.vocab_size,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            num_hidden_layers=config.num_hidden_layers,
+            num_attention_heads=config.num_attention_heads,
+            num_key_value_heads=config.num_key_value_heads,
+            max_position_embeddings=config.max_position_embeddings,
+            rope_theta=config.rope_theta,
+            rms_norm_eps=config.rms_norm_eps,
+            tie_word_embeddings=False,
+            use_qk_norm=config.use_qk_norm,
+            use_v_res=config.use_v_res,
+            use_headwise_gate=config.use_headwise_gate,
+            mlp_act=config.mlp_act,
+            num_loops=config.num_loops,
+            num_prelude_layers=config.num_prelude_layers,
+            num_coda_layers=config.num_coda_layers,
+            max_loops=config.max_loops,
+            aux_loop_weight=0.0,
+            loop_clamp_idx=config.loop_clamp_idx,
+            num_experts=config.num_experts,
+            num_experts_per_tok=config.num_experts_per_tok,
+            moe_intermediate_size=config.moe_intermediate_size,
+            shared_intermediate_size=config.shared_intermediate_size,
+            moe_bias_lr=config.moe_bias_lr,
+            moe_in_prelude_coda=config.moe_in_prelude_coda,
+            initializer_range=config.initializer_range,
+            bos_token_id=config.bos_token_id,
+            eos_token_id=config.eos_token_id,
+            pad_token_id=config.pad_token_id,
+        )
+        self.backbone = SentinelForCausalLM(backbone_cfg)
+        if hasattr(self.backbone, "lm_head"):
+            del self.backbone.lm_head
+
+        h = config.hidden_size
+        self.head = nn.Sequential(
+            nn.LayerNorm(2 * h),
+            nn.Linear(2 * h, h),
+            nn.GELU(),
+            nn.Dropout(config.head_dropout),
+            nn.Linear(h, config.num_axes),
+        )
+        self.post_init()
+
+    def _init_weights(self, module: nn.Module) -> None:
+        std = self.config.initializer_range
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=std)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.LayerNorm):
+            nn.init.ones_(module.weight)
+            nn.init.zeros_(module.bias)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        lengths: Optional[torch.LongTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        num_loops: Optional[int] = None,
+        return_raw_scores: bool = False,
+    ) -> torch.Tensor:
+        """Return z-scored predictions `[B, num_axes]` (or `[0, 10]`-clamped scores if `return_raw_scores=True`)."""
+        K = int(num_loops) if num_loops is not None else int(self.config.num_loops)
+        h = self.backbone.encode_hidden(input_ids, num_loops=K)
+        B, T, _ = h.shape
+        if lengths is None:
+            if attention_mask is not None:
+                lengths = attention_mask.long().sum(dim=1).clamp(min=1, max=T)
+            else:
+                lengths = torch.full((B,), T, device=h.device, dtype=torch.long)
+
+        pos = torch.arange(T, device=h.device).unsqueeze(0)
+        mask = (pos < lengths.unsqueeze(1)).to(h.dtype).unsqueeze(-1)
+        mean_pool = (h * mask).sum(dim=1) / lengths.clamp(min=1).to(h.dtype).unsqueeze(-1)
+        last_idx = (lengths - 1).clamp(min=0, max=T - 1)
+        last_pool = h[torch.arange(B, device=h.device), last_idx]
+        feat = torch.cat([mean_pool, last_pool], dim=-1)
+        z = self.head(feat)
+
+        if not return_raw_scores:
+            return z
+
+        mu = torch.tensor(self.config.score_mean, device=z.device, dtype=torch.float32)
+        sd = torch.tensor(self.config.score_std, device=z.device, dtype=torch.float32)
+        return (z.float() * sd + mu).clamp(0.0, 10.0)
+
+    @torch.no_grad()
+    def score_texts(
+        self,
+        texts: Sequence[str],
+        tokenizer: Any,
+        tracks: Optional[Union[str, Sequence[str]]] = "GENERAL",
+        num_loops: Optional[int] = None,
+        batch_size: int = 32,
+        strip_latex: bool = True,
+    ) -> list[dict[str, float]]:
+        """Score a list of documents on all 5 C1 axes (0–10 scale).
+
+        Args:
+            texts: Input document strings.
+            tokenizer: HuggingFace tokenizer matching the model.
+            tracks: Domain tag string (e.g., `"MATH"`, `"CODE"`, `"GENERAL"`) or per-doc list.
+            num_loops: Test-time depth (`1` for fast Stage-1 triage, `3` for full Stage-2 accuracy).
+            batch_size: Inference batch size.
+            strip_latex: Strip LaTeX preambles up to `\\begin{abstract}` / `\\begin{document}`.
+        """
+        device = next(self.parameters()).device
+        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+        max_chars = self.config.max_chars
+        max_len = self.config.max_len
+        axes = self.config.curator_axes
+
+        if isinstance(tracks, str) or tracks is None:
+            track_list = [str(tracks or "GENERAL").upper()] * len(texts)
+        else:
+            track_list = [str(t).upper() for t in tracks]
+
+        formatted = []
+        for tr, txt in zip(track_list, texts):
+            cleaned = strip_latex_preamble(str(txt)) if strip_latex else str(txt)
+            formatted.append(f"[{tr}]\n{cleaned[:max_chars]}")
+
+        ids_list = [
+            (tokenizer.encode(s, add_special_tokens=False)[:max_len] or [pad_id])
+            for s in formatted
+        ]
+
+        results: list[dict[str, float]] = []
+        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        autocast_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
+        for i in range(0, len(ids_list), batch_size):
+            chunk = ids_list[i : i + batch_size]
+            lens = [len(s) for s in chunk]
+            L = ((max(lens) + 7) // 8) * 8
+            x = torch.full((len(chunk), L), pad_id, dtype=torch.long)
+            for j, seq in enumerate(chunk):
+                x[j, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            x = x.to(device, non_blocking=True)
+            lt = torch.tensor(lens, dtype=torch.long, device=device)
+
+            if device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=autocast_dtype):
+                    raw = self(x, lengths=lt, num_loops=num_loops, return_raw_scores=True)
+            else:
+                raw = self(x, lengths=lt, num_loops=num_loops, return_raw_scores=True)
+
+            for row in raw.cpu().tolist():
+                results.append({ax: float(val) for ax, val in zip(axes, row)})
+
+        return results

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sentinel-looped-moe"
+version = "0.1.0"
+description = "SentinelLooped-MoE: Recurrent-depth Mixture-of-Experts language models and multi-axis data curators"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.3",
+    "transformers>=4.45",
+    "safetensors>=0.4",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "scipy>=1.11",
+    "huggingface_hub>=0.24",
+]
+
+[tool.setuptools.packages.find]
+include = ["sentinel_moe*"]
