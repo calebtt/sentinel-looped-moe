@@ -317,6 +317,7 @@ class SentinelForCausalLM(PreTrainedModel):
     config_class = SentinelConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = False
+    _tied_weights_keys = {"lm_head.weight": "embed_tokens.weight"}
 
     def __init__(self, config: SentinelConfig):
         super().__init__(config)
@@ -386,9 +387,11 @@ class SentinelForCausalLM(PreTrainedModel):
     def set_output_embeddings(self, new_embeddings: nn.Module) -> None:
         self.lm_head = new_embeddings
 
-    def tie_weights(self, **kwargs) -> None:
+    def tie_weights(self, missing_keys: Optional[set[str]] = None, **kwargs) -> None:
         if self.config.tie_word_embeddings and hasattr(self, "lm_head"):
             self.lm_head.weight = self.embed_tokens.weight
+            if missing_keys is not None:
+                missing_keys.discard("lm_head.weight")
 
     def _init_weights(self, module: nn.Module) -> None:
         std = self.config.initializer_range
@@ -463,6 +466,8 @@ class SentinelForCausalLM(PreTrainedModel):
     ) -> torch.Tensor:
         for blk in self.coda:
             h, v0 = blk(h, cos, sin, v0, loop_idx=0)
+        if self.config.tie_word_embeddings and self.lm_head.weight.data_ptr() != self.embed_tokens.weight.data_ptr():
+            self.lm_head.weight = self.embed_tokens.weight
         return self.lm_head(self.final_norm(h))
 
     def forward(
@@ -487,6 +492,8 @@ class SentinelForCausalLM(PreTrainedModel):
         if not self.is_looped:
             for blk in self.layers:
                 x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+            if self.config.tie_word_embeddings and self.lm_head.weight.data_ptr() != self.embed_tokens.weight.data_ptr():
+                self.lm_head.weight = self.embed_tokens.weight
             logits = self.lm_head(self.final_norm(x))
         else:
             K = int(req_loops) if req_loops is not None else int(self.config.num_loops)

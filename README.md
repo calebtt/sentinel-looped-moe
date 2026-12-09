@@ -8,6 +8,13 @@
 
 ---
 
+## Status & Practical Usability (Read First)
+
+- **The two Data Curators (`sentinel-curator-222m-a70m-c1` and `sentinel-curator-34m-a19m-c1`) are usable today** for ranking and filtering English/math/code pretraining corpora on educational and reasoning density (`0.979–0.984` High-IQ AUROC, `+0.947` OOD Spearman vs ModernBERT, up to `460 docs/s` on an RTX 3060). They only inspect the first `3,200` chars (`768` tokens) and do **not** filter toxicity, PII, or factual accuracy.
+- **The two Base Language Models (`sentinel-looped-moe-222m-a70m` and `sentinel-looped-moe-34m-a19m-c1`) are early research checkpoints — NOT production chatbots, coding assistants, or general text generators.** They were trained from scratch on `1.5B` and `498M` tokens respectively with no chat/instruction SFT and a `1024`-token context window. Expect hallucinations, factual errors, and repetition loops (especially on the `34M` model under greedy decoding). They are published for architectural study, mechanistic inspection, benchmarking, and fine-tuning (e.g., as curator backbones).
+
+---
+
 ## Released Models (Hugging Face)
 
 | Model | Role | Params (Active) | Headline Results | Hugging Face |
@@ -69,7 +76,6 @@ model = AutoModelForCausalLM.from_pretrained(
     dtype=torch.bfloat16,  # or torch.float32 on CPU / older GPUs
     trust_remote_code=True,
 ).to("cuda").eval()
-model.tie_weights()
 
 ids = tok("def is_prime(n: int) -> bool:\n", return_tensors="pt")["input_ids"].to("cuda")
 out = model.generate_text(ids, max_new_tokens=64, temperature=0.0, num_loops=3)
