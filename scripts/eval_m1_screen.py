@@ -2,16 +2,18 @@
 """Standardized M1 evaluation harness for comparing trained data-curation checkpoints.
 
 Runs:
-  1. Exact fp32 holdout cross-entropy & bits-per-byte (BPB) on `fineweb_holdout.bin` (and optional extra bins).
-  2. Standard `lm-eval` FineWeb early-signal zero-shot suite in exact fp32 (`trust_remote_code=True`):
+  1. Exact IEEE fp32 (TF32 disabled) holdout cross-entropy & bits-per-byte (BPB) on `fineweb_holdout.bin`.
+  2. Standard `lm-eval` FineWeb early-signal zero-shot suite in fp32 (`trust_remote_code=True`):
      `arc_easy`, `arc_challenge`, `hellaswag`, `piqa`, `winogrande`, `openbookqa`, `sciq`, `boolq`,
      `lambada_openai`, `mmlu`.
-  3. Writes per-arm JSON and an aggregated Markdown comparison table when given multiple `--ckpt` entries.
+  3. Writes per-arm JSON (keyed on exact eval config so stale caches are never reused) and an
+     aggregated Markdown comparison table.
 """
 from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import subprocess
@@ -29,10 +31,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.train_m1_screen import compute_holdout_bytes, eval_holdout_bpb  # noqa: E402
+from scripts.train_m1_screen import compute_holdout_bytes, eval_holdout_bpb, resolve_physical_gpu_id  # noqa: E402
 
 DEFAULT_TASKS = (
     "arc_easy,arc_challenge,hellaswag,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,mmlu"
+)
+CORE9_KEYS: tuple[str, ...] = (
+    "arc_e",
+    "arc_c",
+    "hellaswag",
+    "piqa",
+    "winogrande",
+    "openbookqa",
+    "sciq",
+    "boolq",
+    "mmlu",
 )
 
 
@@ -41,6 +54,30 @@ def extract_metric(task_res: dict[str, Any], keys: tuple[str, ...]) -> float | N
         if k in task_res and task_res[k] is not None:
             return round(100.0 * float(task_res[k]), 2)
     return None
+
+
+def compute_core9_avg(metrics: dict[str, float | None]) -> tuple[float | None, int]:
+    """Return `(avg_core9, n_present)`. Only computes an average when all 9 core tasks are present."""
+    vals = [metrics[k] for k in CORE9_KEYS if metrics.get(k) is not None]
+    if len(vals) != len(CORE9_KEYS):
+        return None, len(vals)
+    return round(sum(vals) / float(len(CORE9_KEYS)), 2), len(vals)
+
+
+def _eval_config_sig(
+    ckpt_dir: Path,
+    holdout_bin: Path | None,
+    holdout_seqs: int,
+    seq_len: int,
+    tasks: str,
+) -> dict[str, Any]:
+    return {
+        "ckpt": str(ckpt_dir.resolve()),
+        "holdout_bin": str(holdout_bin.resolve()) if holdout_bin is not None else None,
+        "holdout_seqs": int(holdout_seqs),
+        "seq_len": int(seq_len),
+        "tasks": ",".join(sorted(t.strip() for t in tasks.split(",") if t.strip())),
+    }
 
 
 def eval_single_ckpt(
@@ -53,25 +90,35 @@ def eval_single_ckpt(
     seq_len: int,
     tasks: str,
     batch_size: int,
+    force: bool = False,
 ) -> dict[str, Any]:
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
     arm_out = out_dir / name
     arm_out.mkdir(parents=True, exist_ok=True)
+    eval_sig = _eval_config_sig(ckpt_dir, holdout_bin, holdout_seqs, seq_len, tasks)
     res_json = arm_out / "m1_eval_summary.json"
-    if res_json.exists():
-        print(f"[skip] already evaluated {name} ({res_json})", flush=True)
-        return json.loads(res_json.read_text())
+    if not force and res_json.exists():
+        cached = json.loads(res_json.read_text())
+        if cached.get("eval_config") == eval_sig:
+            print(f"[skip] already evaluated {name} with matching config ({res_json})", flush=True)
+            return cached
+        print(f"[re-eval] config changed for {name}; recomputing...", flush=True)
 
-    row: dict[str, Any] = {"arm": name, "ckpt": str(ckpt_dir)}
+    row: dict[str, Any] = {"arm": name, "ckpt": str(ckpt_dir), "eval_config": eval_sig}
 
-    # 1. Exact fp32 holdout BPB
+    # 1. Exact IEEE fp32 holdout BPB
     if holdout_bin is not None and holdout_bin.exists():
-        device = torch.device(f"cuda:{gpu_idx}" if torch.cuda.is_available() else "cpu")
-        if torch.cuda.is_available():
+        use_cuda = torch.cuda.is_available() and gpu_idx >= 0
+        device = torch.device(f"cuda:{gpu_idx}" if use_cuda else "cpu")
+        if use_cuda:
             torch.cuda.set_device(device)
         tok = AutoTokenizer.from_pretrained(ckpt_dir, trust_remote_code=True)
-        model = AutoModelForCausalLM.from_pretrained(
-            ckpt_dir, dtype=torch.float32, trust_remote_code=True
-        ).to(device)
+        # Cast explicitly via .to(dtype=torch.float32) for transformers 4.45+ and 5.x compatibility
+        model = AutoModelForCausalLM.from_pretrained(ckpt_dir, trust_remote_code=True).to(
+            device=device, dtype=torch.float32
+        )
         mm = np.memmap(holdout_bin, dtype=np.uint16, mode="r")
         eff_seqs = min(holdout_seqs, len(mm) // seq_len)
         total_bytes = compute_holdout_bytes(mm, tok, eff_seqs, seq_len)
@@ -79,17 +126,19 @@ def eval_single_ckpt(
         row["holdout_loss"] = round(val_loss, 5)
         row["holdout_bpb"] = round(val_bpb, 5)
         del model
-        if torch.cuda.is_available():
+        if use_cuda:
             torch.cuda.empty_cache()
 
-    # 2. Exact fp32 lm-eval suite
-    lm_out = arm_out / "lmeval"
-    jsons = sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
+    # 2. Exact fp32 lm-eval suite (keyed by task-set hash so changed --tasks never reuses stale JSON)
+    task_hash = hashlib.sha256(eval_sig["tasks"].encode("utf-8")).hexdigest()[:10]
+    lm_out = arm_out / f"lmeval_{task_hash}"
+    jsons = [] if force else sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
     if not jsons:
         lmeval_bin = str(Path(sys.executable).parent / "lm_eval")
         env = os.environ.copy()
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
+        env["CUDA_VISIBLE_DEVICES"] = resolve_physical_gpu_id(gpu_idx)
+        use_cuda = torch.cuda.is_available() and gpu_idx >= 0
         cmd = [
             lmeval_bin,
             "--model",
@@ -103,16 +152,19 @@ def eval_single_ckpt(
             "--seed",
             "1234",
             "--device",
-            "cuda:0" if torch.cuda.is_available() else "cpu",
+            "cuda:0" if use_cuda else "cpu",
             "--output_path",
             str(lm_out),
         ]
         print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx}...", flush=True)
         subprocess.run(cmd, env=env, check=True)
         jsons = sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
+    if not jsons:
+        raise RuntimeError(f"lm_eval produced no result JSON under {lm_out}")
 
-    lm_res = json.loads(Path(jsons[-1]).read_text())["results"]
-    metrics = {
+    latest_json = max(jsons, key=lambda p: os.path.getmtime(p))
+    lm_res = json.loads(Path(latest_json).read_text())["results"]
+    metrics: dict[str, Any] = {
         "arc_e": extract_metric(lm_res.get("arc_easy", {}), ("acc_norm,none", "acc,none")),
         "arc_c": extract_metric(lm_res.get("arc_challenge", {}), ("acc_norm,none", "acc,none")),
         "hellaswag": extract_metric(lm_res.get("hellaswag", {}), ("acc_norm,none", "acc,none")),
@@ -124,15 +176,21 @@ def eval_single_ckpt(
         "lambada": extract_metric(lm_res.get("lambada_openai", {}), ("acc,none",)),
         "mmlu": extract_metric(lm_res.get("mmlu", {}), ("acc,none",)),
     }
-    valid_vals = [v for k, v in metrics.items() if v is not None and k != "lambada"]
-    metrics["avg_core9"] = round(sum(valid_vals) / max(len(valid_vals), 1), 2) if valid_vals else None
+    avg_core9, n_present = compute_core9_avg(metrics)
+    metrics["n_core9_present"] = n_present
+    metrics["avg_core9"] = avg_core9
+    if avg_core9 is None:
+        print(
+            f"[WARN] {name}: only {n_present}/{len(CORE9_KEYS)} core-9 tasks present; avg_core9 left as None",
+            flush=True,
+        )
     row["metrics"] = metrics
     res_json.write_text(json.dumps(row, indent=2))
     return row
 
 
 def format_markdown(rows: list[dict[str, Any]]) -> str:
-    cols = ["arc_e", "arc_c", "hellaswag", "piqa", "winogrande", "openbookqa", "sciq", "boolq", "mmlu", "avg_core9"]
+    cols = list(CORE9_KEYS) + ["avg_core9"]
     header = "| Arm | Holdout BPB | " + " | ".join(cols) + " |"
     sep = "|---|---:|" + "|".join(["---:"] * len(cols)) + "|"
     lines = [header, sep]
@@ -154,6 +212,7 @@ def main() -> None:
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--tasks", default=DEFAULT_TASKS)
     ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--force", action="store_true", help="Ignore cached m1_eval_summary.json / lm-eval outputs")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -173,6 +232,7 @@ def main() -> None:
                 seq_len=args.seq_len,
                 tasks=args.tasks,
                 batch_size=args.batch_size,
+                force=args.force,
             )
         )
     md = format_markdown(rows)

@@ -2,10 +2,15 @@
 """Controlled M1 pretraining screen for comparing data curation filters at matched tokens & FLOPs.
 
 Trains a dense SentinelForCausalLM (`num_loops=1`, `num_experts=0`) from scratch on a packed
-`uint16` token stream using Muon (NS-5, fp32) + AdamW with a Warmup-Stable-Decay (WSD) schedule,
-atomic dual-optimizer GradScaler overflow handling, deterministic kill-resume, periodic exact
-fp32 holdout BPB evaluation, GPU thermal guarding, and standalone HuggingFace `save_pretrained`
-export for direct `lm-eval` evaluation.
+`uint16` token stream using Muon (NS-5, IEEE fp32 with TF32 disabled) + AdamW with a
+Warmup-Stable-Decay (WSD) schedule, atomic dual-optimizer GradScaler overflow handling,
+strict deterministic kill-resume, periodic IEEE fp32 holdout BPB evaluation, GPU thermal
+guarding, and standalone HuggingFace `save_pretrained` export for direct `lm-eval` evaluation.
+
+Note on cross-GPU comparability:
+  Use the SAME `--amp-dtype` (and ideally the SAME GPU model) for all arms being directly compared.
+  `--amp-dtype` is intentionally explicit (no silent `auto` switching across GPU generations), and
+  TF32 is explicitly disabled so fp32 Newton-Schulz and holdout BPB evaluations are genuine IEEE fp32.
 """
 from __future__ import annotations
 
@@ -50,6 +55,25 @@ PRESETS: dict[str, dict[str, int]] = {
     },
 }
 
+RESUME_STRICT_KEYS: tuple[str, ...] = (
+    "arm",
+    "preset",
+    "seq_len",
+    "total_steps",
+    "decay_start_step",
+    "warmup_frac",
+    "decay_frac",
+    "global_batch_tokens",
+    "grad_accum",
+    "seed",
+    "lr_muon",
+    "lr_adam",
+    "weight_decay",
+    "amp_dtype",
+    "allow_tf32",
+    "train_bin_sha256_head",
+)
+
 
 def wsd_lr_scale(
     step: int,
@@ -79,10 +103,21 @@ def get_decay_start_step(total_steps: int, warmup_frac: float = 0.03, decay_frac
     return max(warmup_steps, total_steps - decay_steps)
 
 
+def resolve_physical_gpu_id(gpu_idx: int, cuda_visible_devices: str | None = None) -> str:
+    """Map logical PyTorch GPU index to nvidia-smi physical GPU identifier under CUDA_VISIBLE_DEVICES."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES") if cuda_visible_devices is None else cuda_visible_devices
+    if cvd:
+        entries = [x.strip() for x in cvd.split(",") if x.strip()]
+        if 0 <= gpu_idx < len(entries):
+            return entries[gpu_idx]
+    return str(gpu_idx)
+
+
 def query_gpu_temp(gpu_idx: int) -> int | None:
+    phys_id = resolve_physical_gpu_id(gpu_idx)
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits", "-i", str(gpu_idx)],
+            ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits", "-i", phys_id],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=5,
@@ -120,11 +155,15 @@ def load_batch_from_memmap(
 
 
 def compute_holdout_bytes(holdout_mm: np.memmap, tok, val_seqs: int, seq_len: int) -> int:
+    """Compute UTF-8 byte length of decoded non-special target text (`seq[1:]`) across `val_seqs`.
+
+    Provides an exact shared denominator across all arms using the same holdout bin and tokenizer.
+    """
     total_bytes = 0
     for i in range(val_seqs):
         seq = holdout_mm[i * seq_len : (i + 1) * seq_len].tolist()
-        # Predict labels[:, 1:] from hidden[:, :-1], so UTF-8 bytes are over seq[1:]
-        total_bytes += len(tok.decode(seq[1:], clean_up_tokenization_spaces=False).encode("utf-8"))
+        text = tok.decode(seq[1:], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        total_bytes += len(text.encode("utf-8"))
     return max(total_bytes, 1)
 
 
@@ -138,9 +177,13 @@ def eval_holdout_bpb(
     device: torch.device,
     eval_mbs: int = 8,
 ) -> tuple[float, float]:
-    """Exact fp32 cross-entropy and bits-per-byte on the first `val_seqs` sequences of `holdout_mm`."""
+    """Exact IEEE fp32 cross-entropy and holdout bits-per-byte on the first `val_seqs` sequences."""
     was_training = raw_model.training
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
     raw_model.eval()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     total_nll = 0.0
     total_pred_toks = 0
     try:
@@ -155,11 +198,44 @@ def eval_holdout_bpb(
             total_nll += float(out.loss.item()) * n_pred
             total_pred_toks += n_pred
     finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
         if was_training:
             raw_model.train()
     mean_loss = total_nll / max(total_pred_toks, 1)
     bpb = (total_nll / float(val_total_bytes)) / math.log(2.0)
     return mean_loss, bpb
+
+
+def validate_resume_meta(saved_meta: dict[str, Any], expected_meta: dict[str, Any]) -> None:
+    """Reject checkpoint resume if any run-defining hyperparameter, schedule, precision, or data hash differs."""
+    mismatches = []
+    for k in RESUME_STRICT_KEYS:
+        if k not in saved_meta:
+            mismatches.append(f"{k}: missing in checkpoint (expected {expected_meta[k]!r})")
+        elif saved_meta[k] != expected_meta[k]:
+            mismatches.append(f"{k}: saved={saved_meta[k]!r} != requested={expected_meta[k]!r}")
+    if mismatches:
+        raise ValueError("Resume checkpoint metadata mismatch:\n  - " + "\n  - ".join(mismatches))
+
+
+def truncate_metrics_after_step(metrics_path: Path, max_step: int) -> None:
+    """Drop any metrics rows with `step > max_step` so resuming never writes duplicate step logs."""
+    if not metrics_path.exists():
+        return
+    kept: list[str] = []
+    for line in metrics_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+            if int(rec.get("step", 0)) <= max_step:
+                kept.append(line)
+        except json.JSONDecodeError:
+            continue
+    tmp = metrics_path.with_suffix(".jsonl.tmp")
+    tmp.write_text(("\n".join(kept) + "\n") if kept else "")
+    os.replace(tmp, metrics_path)
 
 
 def atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
@@ -200,8 +276,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out-dir", required=True, type=Path, help="Output directory for checkpoints and logs")
     ap.add_argument("--preset", choices=sorted(PRESETS.keys()), default="91m")
     ap.add_argument("--tokenizer", default="calebt9990/sentinel-looped-moe-222m-a70m")
-    ap.add_argument("--gpu", type=int, default=0, help="Physical CUDA GPU index (CUDA_DEVICE_ORDER=PCI_BUS_ID)")
-    ap.add_argument("--amp-dtype", choices=["auto", "bf16", "fp16"], default="auto")
+    ap.add_argument("--gpu", type=int, default=0, help="Logical CUDA GPU index (CUDA_DEVICE_ORDER=PCI_BUS_ID)")
+    ap.add_argument(
+        "--amp-dtype",
+        choices=["fp16", "bf16", "fp32"],
+        default="fp16",
+        help="Explicit autocast precision (pin the same dtype across all arms being compared)",
+    )
     ap.add_argument("--compile", action="store_true", help="Enable torch.compile (recommended on SM >= 80)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--seq-len", type=int, default=1024)
@@ -237,25 +318,31 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("total_tokens must be >= global_batch_tokens")
     decay_start_step = get_decay_start_step(total_steps, args.warmup_frac, args.decay_frac)
 
-    use_cuda = torch.cuda.is_available()
+    use_cuda = torch.cuda.is_available() and args.gpu >= 0
     device = torch.device(f"cuda:{args.gpu}" if use_cuda else "cpu")
+    # Explicitly disable TF32 so fp32 Newton-Schulz and fp32 holdout BPB are true IEEE fp32 on all GPUs
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     if use_cuda:
         torch.cuda.set_device(device)
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        sm_major = torch.cuda.get_device_capability(device)[0]
         gpu_name = torch.cuda.get_device_name(device)
+        if args.amp_dtype == "bf16" and not torch.cuda.is_bf16_supported():
+            raise RuntimeError(f"--amp-dtype bf16 requested on GPU{args.gpu} ({gpu_name}), which does not support bf16")
     else:
-        sm_major = 0
         gpu_name = "cpu"
 
-    if args.amp_dtype == "auto":
-        amp_dtype = torch.bfloat16 if (use_cuda and sm_major >= 8) else torch.float16
+    if not use_cuda or args.amp_dtype == "fp32":
+        amp_dtype = torch.float32
+        use_amp = False
+        amp_label = "fp32"
     elif args.amp_dtype == "bf16":
         amp_dtype = torch.bfloat16
+        use_amp = True
+        amp_label = "bf16"
     else:
         amp_dtype = torch.float16
-    use_amp = use_cuda
+        use_amp = True
+        amp_label = "fp16"
     use_scaler = use_cuda and (amp_dtype == torch.float16)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -306,7 +393,7 @@ def main(argv: list[str] | None = None) -> None:
     n_params = sum(p.numel() for p in raw_model.parameters())
     n_nonemb = n_params - raw_model.embed_tokens.weight.numel()
 
-    # Always use fp32 Newton-Schulz (`muon_use_bf16=False`) for exact cross-GPU optimizer parity
+    # IEEE fp32 Newton-Schulz (`muon_use_bf16=False`, `allow_tf32=False`) on all hardware
     opt_muon, opt_adam = build_muon_adamw_optimizers(
         raw_model,
         lr_muon=args.lr_muon,
@@ -316,19 +403,43 @@ def main(argv: list[str] | None = None) -> None:
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
+    meta = {
+        "arm": args.arm,
+        "preset": args.preset,
+        "params_total": n_params,
+        "params_nonemb": n_nonemb,
+        "gpu_idx": args.gpu,
+        "gpu_name": gpu_name,
+        "amp_dtype": amp_label,
+        "allow_tf32": False,
+        "muon_ns_dtype": "ieee_fp32",
+        "compiled": bool(args.compile and use_cuda),
+        "seed": args.seed,
+        "seq_len": args.seq_len,
+        "total_tokens": total_steps * args.global_batch_tokens,
+        "total_steps": total_steps,
+        "decay_start_step": decay_start_step,
+        "warmup_frac": args.warmup_frac,
+        "decay_frac": args.decay_frac,
+        "global_batch_tokens": args.global_batch_tokens,
+        "micro_batch_size": args.micro_batch_size,
+        "grad_accum": grad_accum,
+        "lr_muon": args.lr_muon,
+        "lr_adam": args.lr_adam,
+        "weight_decay": args.weight_decay,
+        "train_bin": str(args.train_bin),
+        "train_bin_sha256_head": file_sha256_head(args.train_bin),
+    }
+
     start_step = 0
     tokens_seen = 0
     skipped_steps = 0
     best_val_bpb = float("inf")
     ckpt_latest = args.out_dir / "ckpt_latest.pt"
+    metrics_path = args.out_dir / "metrics.jsonl"
     if args.resume and ckpt_latest.exists():
         ckpt = torch.load(ckpt_latest, map_location="cpu", weights_only=False)
-        saved_meta = ckpt.get("meta", {})
-        if saved_meta.get("preset") not in (None, args.preset) or saved_meta.get("seq_len") not in (None, args.seq_len):
-            raise ValueError(
-                f"Checkpoint mismatch: saved preset={saved_meta.get('preset')} seq_len={saved_meta.get('seq_len')} "
-                f"vs requested preset={args.preset} seq_len={args.seq_len}"
-            )
+        validate_resume_meta(ckpt.get("meta", {}), meta)
         raw_model.load_state_dict(ckpt["model_state"])
         raw_model.tie_weights()
         opt_muon.load_state_dict(ckpt["opt_muon_state"])
@@ -343,46 +454,21 @@ def main(argv: list[str] | None = None) -> None:
             torch.set_rng_state(ckpt["torch_rng"])
         if use_cuda and "cuda_rng" in ckpt and ckpt["cuda_rng"] is not None:
             torch.cuda.set_rng_state(ckpt["cuda_rng"], device=device)
+        truncate_metrics_after_step(metrics_path, start_step)
         print(f"[resume] restored step={start_step:,}/{total_steps:,} tokens={tokens_seen:,} from {ckpt_latest}", flush=True)
         if start_step >= total_steps and (args.out_dir / "hf_final/model.safetensors").exists():
             print(f"[skip] run already completed at step {start_step:,}/{total_steps:,}", flush=True)
             return
 
     model: torch.nn.Module = torch.compile(raw_model) if (args.compile and use_cuda) else raw_model
-
-    meta = {
-        "arm": args.arm,
-        "preset": args.preset,
-        "params_total": n_params,
-        "params_nonemb": n_nonemb,
-        "gpu_idx": args.gpu,
-        "gpu_name": gpu_name,
-        "amp_dtype": str(amp_dtype).split(".")[-1] if use_amp else "fp32",
-        "muon_ns_dtype": "fp32",
-        "compiled": bool(args.compile and use_cuda),
-        "seed": args.seed,
-        "seq_len": args.seq_len,
-        "total_tokens": total_steps * args.global_batch_tokens,
-        "total_steps": total_steps,
-        "decay_start_step": decay_start_step,
-        "global_batch_tokens": args.global_batch_tokens,
-        "micro_batch_size": args.micro_batch_size,
-        "grad_accum": grad_accum,
-        "lr_muon": args.lr_muon,
-        "lr_adam": args.lr_adam,
-        "weight_decay": args.weight_decay,
-        "train_bin": str(args.train_bin),
-        "train_bin_sha256_head": file_sha256_head(args.train_bin),
-    }
     (args.out_dir / "train_meta.json").write_text(json.dumps(meta, indent=2))
     print(
         f"[init] arm={args.arm} preset={args.preset} ({n_params/1e6:.1f}M/{n_nonemb/1e6:.1f}M nonemb) | "
-        f"GPU{args.gpu}={gpu_name} amp={meta['amp_dtype']} compile={meta['compiled']} | "
+        f"GPU{args.gpu}={gpu_name} amp={amp_label} tf32=False compile={meta['compiled']} | "
         f"steps={total_steps:,} ({meta['total_tokens']/1e9:.3f}B tok, decay@{decay_start_step:,})",
         flush=True,
     )
 
-    metrics_path = args.out_dir / "metrics.jsonl"
     model.train()
     t_run = time.perf_counter()
     t_log = time.perf_counter()
@@ -403,7 +489,7 @@ def main(argv: list[str] | None = None) -> None:
         opt_muon.zero_grad(set_to_none=True)
         opt_adam.zero_grad(set_to_none=True)
 
-        step_loss = 0.0
+        step_loss_t = torch.zeros((), device=device, dtype=torch.float32)
         base_seq = step * global_batch_seqs
         for acc_i in range(grad_accum):
             seq_start = base_seq + acc_i * args.micro_batch_size
@@ -417,12 +503,13 @@ def main(argv: list[str] | None = None) -> None:
                 scaler.scale(loss).backward()
             else:
                 loss.backward()
-            step_loss += float(loss.detach().item())
+            step_loss_t.add_(loss.detach().float())
 
         if use_scaler:
             scaler.unscale_(opt_muon)
             scaler.unscale_(opt_adam)
         grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
+        step_loss = float(step_loss_t.item())
         grad_finite = bool(torch.isfinite(grad_norm).item()) and math.isfinite(step_loss)
         if grad_finite:
             if use_scaler:

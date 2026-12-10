@@ -206,25 +206,34 @@ def test_muon_skips_empty_experts_and_bias_clamps_centered():
 
 
 def test_m1_wsd_schedule_and_dense_screen_helpers(tmp_path):
+    import json
+    import math
     import numpy as np
+    import pytest
+    import torch.nn.functional as F
+    from scripts.eval_m1_screen import CORE9_KEYS, compute_core9_avg
     from scripts.train_m1_screen import (
         build_sequence_order,
+        compute_holdout_bytes,
         eval_holdout_bpb,
         get_decay_start_step,
         load_batch_from_memmap,
+        resolve_physical_gpu_id,
+        truncate_metrics_after_step,
+        validate_resume_meta,
         wsd_lr_scale,
     )
 
     total = 1000
-    assert wsd_lr_scale(0, total, warmup_frac=0.03, decay_frac=0.15) == 1.0 / 30.0
+    assert wsd_lr_scale(0, total, warmup_frac=0.03, decay_frac=0.15) == pytest.approx(1.0 / 30.0)
     assert wsd_lr_scale(29, total, warmup_frac=0.03, decay_frac=0.15) == 1.0
     decay_start = get_decay_start_step(total, warmup_frac=0.03, decay_frac=0.15)
     assert decay_start == 850
-    assert wsd_lr_scale(decay_start - 1, total, warmup_frac=0.03, decay_frac=0.15) == 1.0
     assert wsd_lr_scale(decay_start, total, warmup_frac=0.03, decay_frac=0.15) == 1.0
-    assert 0.0 < wsd_lr_scale(total - 1, total, warmup_frac=0.03, decay_frac=0.15) < 0.02
+    assert wsd_lr_scale(925, total, warmup_frac=0.03, decay_frac=0.15) == pytest.approx(0.5)
+    assert wsd_lr_scale(total - 1, total, warmup_frac=0.03, decay_frac=0.15) == pytest.approx(1.0 / 150.0)
 
-    # Deterministic permutation + exact dense fp32 holdout BPB evaluation on CPU
+    # Deterministic permutation + exact row content verification
     bin_path = tmp_path / "toy.bin"
     arr = np.arange(512, dtype=np.uint16) % 200
     arr.tofile(bin_path)
@@ -235,15 +244,150 @@ def test_m1_wsd_schedule_and_dense_screen_helpers(tmp_path):
     assert np.array_equal(order_a, order_b)
     assert not np.array_equal(order_a, order_c)
 
-    batch = load_batch_from_memmap(mm, order_a, start_seq=0, batch_seqs=2, seq_len=32)
+    batch = load_batch_from_memmap(mm, order_a, start_seq=2, batch_seqs=2, seq_len=32)
     assert batch.shape == (2, 32) and batch.dtype == torch.int64
+    for r in range(2):
+        expected = arr[int(order_a[2 + r]) * 32 : (int(order_a[2 + r]) + 1) * 32]
+        assert np.array_equal(batch[r].numpy(), expected)
 
+    # compute_holdout_bytes counts decoded non-special target bytes over seq[1:]
+    class _MockTok:
+        def decode(self, ids, skip_special_tokens=True, clean_up_tokenization_spaces=False):
+            return "".join("ab" for t in ids if not (skip_special_tokens and t == 0))
+
+    n_bytes = compute_holdout_bytes(mm, _MockTok(), val_seqs=2, seq_len=16)
+    expected_non_zero = sum(int(x != 0) for x in mm[1:16]) + sum(int(x != 0) for x in mm[17:32])
+    assert n_bytes == 2 * expected_non_zero
+
+    # eval_holdout_bpb matches exact non-chunked fp32 cross-entropy AND exact loss->BPB conversion
     cfg = _tiny_cfg(num_loops=1, num_experts=0, num_prelude_layers=0, num_coda_layers=0, num_hidden_layers=2)
-    dense = SentinelForCausalLM(cfg)
+    torch.manual_seed(123)
+    dense = SentinelForCausalLM(cfg).eval()
     assert not dense.is_looped
     opt_m, _ = build_muon_adamw_optimizers(dense, muon_use_bf16=False)
     assert all(g["use_bf16"] is False for g in opt_m.param_groups)
-    val_loss, val_bpb = eval_holdout_bpb(dense, mm, val_seqs=4, seq_len=32, val_total_bytes=400, device=torch.device("cpu"))
-    assert val_loss > 0.0 and val_bpb > 0.0
+    val_loss, val_bpb = eval_holdout_bpb(
+        dense, mm, val_seqs=4, seq_len=32, val_total_bytes=400, device=torch.device("cpu"), eval_mbs=2
+    )
+    x_ref = torch.from_numpy(np.asarray(mm[: 4 * 32], dtype=np.int64).reshape(4, 32))
+    with torch.no_grad():
+        logits_ref = dense(input_ids=x_ref).logits
+        ref_loss = float(F.cross_entropy(logits_ref[:, :-1, :].reshape(-1, cfg.vocab_size), x_ref[:, 1:].reshape(-1)))
+    assert val_loss == pytest.approx(ref_loss, abs=1e-5)
+    assert val_bpb == pytest.approx((ref_loss * (4 * 31) / 400.0) / math.log(2.0), abs=1e-5)
+
+    # Strict resume metadata validation rejects mismatches
+    good_meta = {
+        "arm": "a", "preset": "91m", "seq_len": 1024, "total_steps": 100, "decay_start_step": 85,
+        "warmup_frac": 0.03, "decay_frac": 0.15, "global_batch_tokens": 131072, "grad_accum": 8,
+        "seed": 42, "lr_muon": 3e-3, "lr_adam": 1.5e-3, "weight_decay": 0.1,
+        "amp_dtype": "fp16", "allow_tf32": False, "train_bin_sha256_head": "deadbeef",
+    }
+    validate_resume_meta(good_meta, dict(good_meta))
+    for bad_k, bad_v in [("total_steps", 200), ("seed", 99), ("amp_dtype", "bf16"), ("train_bin_sha256_head", "0000")]:
+        bad_meta = dict(good_meta, **{bad_k: bad_v})
+        with pytest.raises(ValueError, match=bad_k):
+            validate_resume_meta(bad_meta, good_meta)
+
+    # Physical GPU mapping under CUDA_VISIBLE_DEVICES
+    assert resolve_physical_gpu_id(0, "1,0") == "1"
+    assert resolve_physical_gpu_id(1, "1,0") == "0"
+    assert resolve_physical_gpu_id(1, "") == "1"
+
+    # Metrics log truncation prevents duplicate rows on resume
+    mpath = tmp_path / "metrics.jsonl"
+    mpath.write_text("\n".join(json.dumps({"step": s}) for s in [1, 2, 3, 4]) + "\n")
+    truncate_metrics_after_step(mpath, 2)
+    assert [json.loads(ln)["step"] for ln in mpath.read_text().splitlines()] == [1, 2]
+
+    # Core-9 average requires all 9 tasks
+    full_m = {k: 50.0 for k in CORE9_KEYS}
+    assert compute_core9_avg(full_m) == (50.0, 9)
+    partial_m = dict(full_m, mmlu=None)
+    assert compute_core9_avg(partial_m) == (None, 8)
+
+
+def test_m1_cpu_kill_resume_bit_parity_and_tf32_guard(tmp_path):
+    """Verify kill-resume produces bit-identical weights to an uninterrupted run and keeps allow_tf32=False."""
+    import numpy as np
+    from scripts.train_m1_screen import (
+        atomic_torch_save,
+        build_sequence_order,
+        load_batch_from_memmap,
+        set_optimizer_lrs,
+        wsd_lr_scale,
+    )
+
+    bin_path = tmp_path / "train.bin"
+    np.random.default_rng(7).integers(0, 200, size=2048, dtype=np.uint16).tofile(bin_path)
+    mm = np.memmap(bin_path, dtype=np.uint16, mode="r")
+    order = build_sequence_order(len(mm) // 16, seed=42)
+    cfg = _tiny_cfg(num_loops=1, num_experts=0, num_prelude_layers=0, num_coda_layers=0, num_hidden_layers=2)
+
+    def _run(steps_range, ckpt_in=None, ckpt_out=None):
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.manual_seed(42)
+        m = SentinelForCausalLM(cfg)
+        opt_m, opt_a = build_muon_adamw_optimizers(m, lr_muon=3e-3, lr_adam=1.5e-3, muon_use_bf16=False)
+        if ckpt_in is not None:
+            ck = torch.load(ckpt_in, map_location="cpu", weights_only=False)
+            m.load_state_dict(ck["model_state"])
+            m.tie_weights()
+            opt_m.load_state_dict(ck["opt_muon_state"])
+            opt_a.load_state_dict(ck["opt_adam_state"])
+            torch.set_rng_state(ck["torch_rng"])
+        for step in steps_range:
+            s = wsd_lr_scale(step, 4, warmup_frac=0.25, decay_frac=0.25)
+            set_optimizer_lrs(opt_m, opt_a, 3e-3, 1.5e-3, s)
+            opt_m.zero_grad(set_to_none=True)
+            opt_a.zero_grad(set_to_none=True)
+            x = load_batch_from_memmap(mm, order, step * 2, 2, 16)
+            m(input_ids=x, labels=x, chunked_loss=True, loss_chunk_tokens=16).loss.backward()
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            assert torch.backends.cuda.matmul.allow_tf32 is False
+            opt_m.step()
+            opt_a.step()
+        if ckpt_out is not None:
+            atomic_torch_save(
+                {
+                    "model_state": m.state_dict(),
+                    "opt_muon_state": opt_m.state_dict(),
+                    "opt_adam_state": opt_a.state_dict(),
+                    "torch_rng": torch.get_rng_state(),
+                },
+                ckpt_out,
+            )
+        return m
+
+    m_full = _run(range(0, 4))
+    ckpt_p = tmp_path / "ckpt.pt"
+    _run(range(0, 2), ckpt_out=ckpt_p)
+    m_resumed = _run(range(2, 4), ckpt_in=ckpt_p)
+
+    for (k1, v1), (k2, v2) in zip(m_full.state_dict().items(), m_resumed.state_dict().items()):
+        assert k1 == k2 and torch.equal(v1, v2), f"Mismatch on {k1}"
+
+    # Verify atomic dual-optimizer GradScaler skip when only one optimizer has an inf gradient (CUDA if available)
+    if torch.cuda.is_available():
+        p1 = torch.nn.Parameter(torch.ones(4, device="cuda"))
+        p2 = torch.nn.Parameter(torch.ones(4, device="cuda"))
+        o1 = torch.optim.SGD([p1], lr=0.1)
+        o2 = torch.optim.SGD([p2], lr=0.1)
+        sc = torch.amp.GradScaler("cuda", init_scale=1024.0)
+        sc.scale((p1 + p2).sum()).backward()
+        p1.grad[0] = float("inf")
+        sc.unscale_(o1)
+        sc.unscale_(o2)
+        gn = torch.nn.utils.clip_grad_norm_([p1, p2], 1.0)
+        assert not torch.isfinite(gn)
+        if torch.isfinite(gn):
+            sc.step(o1)
+            sc.step(o2)
+        sc.update()
+        assert torch.equal(p1.detach(), torch.ones(4, device="cuda"))
+        assert torch.equal(p2.detach(), torch.ones(4, device="cuda"))
+        assert sc.get_scale() == 512.0
+
+
 
 
