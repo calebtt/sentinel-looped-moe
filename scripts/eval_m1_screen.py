@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -70,19 +71,22 @@ def compute_core9_avg(metrics: dict[str, float | None]) -> tuple[float | None, i
     return round(sum(vals) / float(len(CORE9_KEYS)), 2), len(vals)
 
 
+def get_lmeval_version() -> str:
+    for pkg in ("lm-eval", "lm_eval"):
+        try:
+            return importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return "unknown"
+
+
 def checkpoint_content_digest(ckpt_dir: Path) -> str:
-    """Compute a deterministic SHA-256 digest over checkpoint weight/config/code files."""
+    """Compute a deterministic SHA-256 digest over all non-hidden files in the checkpoint directory."""
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory not found: {ckpt_dir}")
     h = hashlib.sha256()
     files = sorted(
-        p
-        for p in ckpt_dir.iterdir()
-        if p.is_file()
-        and (
-            p.suffix in (".safetensors", ".bin", ".json", ".py")
-            and not p.name.startswith(".")
-        )
+        p for p in ckpt_dir.iterdir() if p.is_file() and not p.name.startswith(".")
     )
     if not files:
         raise FileNotFoundError(f"No checkpoint files found in {ckpt_dir}")
@@ -101,6 +105,7 @@ def _eval_config_sig(
     seq_len: int,
     tasks: str,
     batch_size: int,
+    seed: int = 1234,
 ) -> dict[str, Any]:
     if holdout_bin is not None and not holdout_bin.exists():
         raise FileNotFoundError(f"Holdout bin not found: {holdout_bin}")
@@ -113,17 +118,21 @@ def _eval_config_sig(
         "seq_len": int(seq_len),
         "tasks": ",".join(sorted(t.strip() for t in tasks.split(",") if t.strip())),
         "batch_size": int(batch_size),
+        "seed": int(seed),
+        "lm_eval_version": get_lmeval_version(),
         "allow_tf32": False,
     }
 
 
 def lmeval_cache_key(eval_sig: dict[str, Any]) -> str:
-    """Hash checkpoint content digest + task list + batch size + TF32 setting for lm-eval dir naming."""
+    """Hash checkpoint content digest + task list + batch size + seed + lm_eval version + TF32 setting."""
     payload = json.dumps(
         {
             "ckpt_digest": eval_sig["ckpt_digest"],
             "tasks": eval_sig["tasks"],
             "batch_size": eval_sig["batch_size"],
+            "seed": eval_sig["seed"],
+            "lm_eval_version": eval_sig["lm_eval_version"],
             "allow_tf32": eval_sig["allow_tf32"],
         },
         sort_keys=True,
@@ -195,11 +204,12 @@ def eval_single_ckpt(
     lm_out = arm_out / f"lmeval_{lmeval_cache_key(eval_sig)}"
     jsons = [] if force else sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
     if not jsons:
-        lmeval_bin = str(Path(sys.executable).parent / "lm_eval")
         env = build_lmeval_env(gpu_idx)
         use_cuda = torch.cuda.is_available() and gpu_idx >= 0
         cmd = [
-            lmeval_bin,
+            sys.executable,
+            "-m",
+            "lm_eval",
             "--model",
             "hf",
             "--model_args",
@@ -209,7 +219,7 @@ def eval_single_ckpt(
             "--batch_size",
             str(batch_size),
             "--seed",
-            "1234",
+            str(eval_sig["seed"]),
             "--device",
             "cuda:0" if use_cuda else "cpu",
             "--output_path",

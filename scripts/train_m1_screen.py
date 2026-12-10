@@ -40,6 +40,13 @@ if str(REPO_ROOT) not in sys.path:
 from sentinel_moe import SentinelConfig, SentinelForCausalLM, build_muon_adamw_optimizers  # noqa: E402
 
 PRESETS: dict[str, dict[str, int]] = {
+    "tiny": {
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+    },
     "64m": {
         "hidden_size": 512,
         "intermediate_size": 2048,
@@ -74,9 +81,13 @@ RESUME_STRICT_KEYS: tuple[str, ...] = (
     "grad_clip",
     "amp_dtype",
     "allow_tf32",
+    "muon_ns_dtype",
+    "compiled",
     "train_bin_size_bytes",
     "train_bin_n_seqs",
     "train_bin_sha256",
+    "val_bin_sha256",
+    "val_seqs",
 )
 
 
@@ -113,8 +124,11 @@ def resolve_physical_gpu_id(gpu_idx: int, cuda_visible_devices: str | None = Non
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES") if cuda_visible_devices is None else cuda_visible_devices
     if cvd:
         entries = [x.strip() for x in cvd.split(",") if x.strip()]
-        if 0 <= gpu_idx < len(entries):
-            return entries[gpu_idx]
+        if not (0 <= gpu_idx < len(entries)):
+            raise ValueError(
+                f"Logical GPU index {gpu_idx} out of range for CUDA_VISIBLE_DEVICES={cvd!r} ({len(entries)} GPUs)"
+            )
+        return entries[gpu_idx]
     return str(gpu_idx)
 
 
@@ -263,17 +277,26 @@ def validate_resume_meta(saved_meta: dict[str, Any], expected_meta: dict[str, An
         raise ValueError("Resume checkpoint metadata mismatch:\n  - " + "\n  - ".join(mismatches))
 
 
-def check_fresh_out_dir(out_dir: Path) -> None:
-    """Refuse to overwrite/interleave existing run artifacts unless `--resume` is explicitly passed."""
+def check_fresh_out_dir(out_dir: Path, resume_requested: bool = False) -> None:
+    """Refuse to overwrite/interleave existing run artifacts when starting without a checkpoint."""
     existing = [
         name
         for name in ("ckpt_latest.pt", "metrics.jsonl", "hf_pre_decay", "hf_final", "summary.json")
         if (out_dir / name).exists()
     ]
     if existing:
+        if resume_requested:
+            raise FileExistsError(
+                f"--resume was passed, but no ckpt_latest.pt exists in {out_dir} while stale artifacts "
+                f"({', '.join(existing)}) are present. Remove stale files or use a new --out-dir."
+            )
+        hint = (
+            "Pass --resume to continue from ckpt_latest.pt or use a new --out-dir."
+            if "ckpt_latest.pt" in existing
+            else "Remove stale files or use a new --out-dir."
+        )
         raise FileExistsError(
-            f"Output dir {out_dir} already contains existing run artifacts ({', '.join(existing)}). "
-            "Pass --resume to continue that run or use a new --out-dir."
+            f"Output dir {out_dir} already contains existing run artifacts ({', '.join(existing)}). {hint}"
         )
 
 
@@ -398,8 +421,11 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("total_tokens must be >= global_batch_tokens")
     decay_start_step = get_decay_start_step(total_steps, args.warmup_frac, args.decay_frac)
 
+    ckpt_latest = args.out_dir / "ckpt_latest.pt"
     if not args.resume:
-        check_fresh_out_dir(args.out_dir)
+        check_fresh_out_dir(args.out_dir, resume_requested=False)
+    elif not ckpt_latest.exists():
+        check_fresh_out_dir(args.out_dir, resume_requested=True)
 
     use_cuda = torch.cuda.is_available() and args.gpu >= 0
     device = torch.device(f"cuda:{args.gpu}" if use_cuda else "cpu")
@@ -445,6 +471,7 @@ def main(argv: list[str] | None = None) -> None:
     val_mm = None
     val_total_bytes = 0
     eff_val_seqs = 0
+    val_bin_sha256: str | None = None
     if args.val_bin is not None:
         if not args.val_bin.exists():
             raise FileNotFoundError(f"Validation bin not found: {args.val_bin}")
@@ -456,6 +483,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"Validation bin {args.val_bin} has only {len(val_mm):,} tokens (< seq_len={args.seq_len})"
             )
         val_total_bytes = compute_holdout_bytes(val_mm, tok, eff_val_seqs, args.seq_len)
+        val_bin_sha256 = file_sha256(args.val_bin)
 
     torch.manual_seed(args.seed)
     if use_cuda:
@@ -524,13 +552,15 @@ def main(argv: list[str] | None = None) -> None:
         "train_bin_size_bytes": int(train_bin_size),
         "train_bin_n_seqs": int(n_seqs),
         "train_bin_sha256": file_sha256(args.train_bin),
+        "val_bin": str(args.val_bin) if args.val_bin is not None else None,
+        "val_bin_sha256": val_bin_sha256,
+        "val_seqs": int(eff_val_seqs),
     }
 
     start_step = 0
     tokens_seen = 0
     skipped_steps = 0
     best_val_bpb = float("inf")
-    ckpt_latest = args.out_dir / "ckpt_latest.pt"
     metrics_path = args.out_dir / "metrics.jsonl"
     if args.resume and ckpt_latest.exists():
         ckpt = torch.load(ckpt_latest, map_location="cpu", weights_only=False)
