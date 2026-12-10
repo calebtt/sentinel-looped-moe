@@ -126,7 +126,7 @@ def run_grok(
 
 def run_claude(prompt_text: str, cwd: Path, claude_bin: str, session_id: str | None, timeout: int) -> tuple[str, str, float]:
     t0 = time.time()
-    cmd = [claude_bin, "-p", "--permission-mode", "plan"]
+    cmd = [claude_bin, "-p", "--allowedTools", "Read,Grep,Glob"]
     if session_id:
         cmd += ["-r", session_id]
     try:
@@ -170,11 +170,22 @@ def main() -> None:
         )
         if rc != 0:
             raise RuntimeError(f"gh pr view failed: {pr_context}")
-        # Prefer local three-dot git diff against baseRefName to avoid GitHub API diff cache lag right after push
-        rc_b, base_ref = run_capture(["gh", "pr", "view", str(args.pr), "--json", "baseRefName", "-q", ".baseRefName"], cwd=cwd)
-        base_name = base_ref.strip() if rc_b == 0 and base_ref.strip() else "main"
-        rc_d, diff_text = run_capture(["git", "diff", f"{base_name}...HEAD"], cwd=cwd)
-        if rc_d != 0 or not diff_text.strip():
+        # Only use local three-dot git diff when local HEAD strictly matches PR headRefOid (avoids reviewing wrong branch)
+        rc_m, meta_out = run_capture(
+            ["gh", "pr", "view", str(args.pr), "--json", "baseRefName,headRefOid", "--template",
+             "{{.baseRefName}} {{.headRefOid}}"],
+            cwd=cwd,
+        )
+        rc_h, local_head = run_capture(["git", "rev-parse", "HEAD"], cwd=cwd)
+        diff_text = ""
+        if rc_m == 0 and rc_h == 0:
+            parts = meta_out.strip().split()
+            if len(parts) == 2 and parts[1] == local_head.strip():
+                base_ref = f"origin/{parts[0]}"
+                rc_d, local_diff = run_capture(["git", "diff", f"{base_ref}...HEAD"], cwd=cwd)
+                if rc_d == 0 and local_diff.strip():
+                    diff_text = local_diff
+        if not diff_text.strip():
             rc, diff_text = run_capture(["gh", "pr", "diff", str(args.pr)], cwd=cwd)
             if rc != 0:
                 raise RuntimeError(f"gh pr diff failed: {diff_text}")
@@ -249,7 +260,7 @@ def main() -> None:
         combined_parts.append(comment)
         if args.post_to_github and args.pr is not None:
             gh_body = comment if len(comment) <= 60000 else (comment[:59950] + "\n\n... [truncated for GitHub comment limit]")
-            rc, cout = run_capture(["gh", "pr", "comment", str(args.pr), "--body", gh_body], cwd=cwd)
+            rc, cout = run_capture(["gh", "pr", "comment", str(args.pr), "--body-file", "-"], cwd=cwd, stdin_text=gh_body)
             if rc != 0:
                 print(f"  [WARN] failed to post {name} comment to PR #{args.pr}: {cout}", flush=True)
             else:

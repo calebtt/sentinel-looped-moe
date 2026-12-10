@@ -115,7 +115,9 @@ def build_muon_adamw_optimizers(
 
     When `router_lr_scale` is `None` (default), router weights stay in the standard `decay` AdamW group
     for full checkpoint backward-compatibility. Pass a float (e.g. `0.3`) to place routers in a dedicated
-    `"router"` group with `lr_scale` metadata and zero weight decay during warmup.
+    `"router"` group with `lr_scale` metadata and initial `weight_decay=0.0`. External LR schedulers
+    should multiply by `group.get("lr_scale", 1.0)` and restore `weight_decay` on the `"router"` group
+    after warmup if desired.
     """
     muon_params = []
     adam_decay = []

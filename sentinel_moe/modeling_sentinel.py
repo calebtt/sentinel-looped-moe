@@ -233,7 +233,6 @@ class SentinelMoE(nn.Module):
         x: torch.Tensor,
         loop_idx: int = 0,
         record_load: bool = True,
-        precast_bf16: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         B, T, D = x.shape
         N = B * T
@@ -286,13 +285,11 @@ class SentinelMoE(nn.Module):
 
         if use_grouped:
             offs = counts.cumsum(0, dtype=torch.int32)
-            if precast_bf16 is not None:
-                w_up_bf16, w_dn_bf16 = precast_bf16
-            else:
-                w_up_bf16 = self.experts_w_up.to(torch.bfloat16)
-                w_dn_bf16 = self.experts_w_down.to(torch.bfloat16)
-            h = self._act(torch._grouped_mm(x_sorted.to(torch.bfloat16), w_up_bf16, offs=offs)).to(torch.bfloat16)
-            y_sorted = torch._grouped_mm(h, w_dn_bf16, offs=offs)
+            # Cast per call so each loop pass reduces gradients into fp32 master weights in fp32 (not bf16)
+            h = self._act(
+                torch._grouped_mm(x_sorted.to(torch.bfloat16), self.experts_w_up.to(torch.bfloat16), offs=offs)
+            ).to(torch.bfloat16)
+            y_sorted = torch._grouped_mm(h, self.experts_w_down.to(torch.bfloat16), offs=offs)
         else:
             counts_list = counts.tolist()
             y_chunks = []
@@ -332,12 +329,13 @@ class SentinelBlock(nn.Module):
         v0: Optional[torch.Tensor],
         loop_idx: int = 0,
         record_load: bool = True,
-        precast_bf16: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        pass_idx: Optional[int] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         attn_out, v0_out = self.attn(self.norm1(x), cos, sin, v0, loop_idx=loop_idx)
         x = x + attn_out
         if self.use_moe:
-            x = x + self.mlp(self.norm2(x), loop_idx=loop_idx, record_load=record_load, precast_bf16=precast_bf16)
+            stat_idx = loop_idx if pass_idx is None else pass_idx
+            x = x + self.mlp(self.norm2(x), loop_idx=stat_idx, record_load=record_load)
         else:
             x = x + self.mlp(self.norm2(x))
         return x, v0_out
@@ -641,7 +639,15 @@ class SentinelForCausalLM(PreTrainedModel):
                 first_call = key not in seen_ckpt_passes
                 if first_call:
                     seen_ckpt_passes.add(key)
-                return blk(h_arg, cos, sin, v0_arg, loop_idx=clamped_loop_idx, record_load=first_call)
+                return blk(
+                    h_arg,
+                    cos,
+                    sin,
+                    v0_arg,
+                    loop_idx=clamped_loop_idx,
+                    record_load=first_call,
+                    pass_idx=raw_pass_idx,
+                )
 
             return torch.utils.checkpoint.checkpoint(_fn, h_in, v0_in, use_reentrant=False)
 
@@ -650,13 +656,13 @@ class SentinelForCausalLM(PreTrainedModel):
                 if use_ckpt:
                     x, v0 = _ckpt_block_call(blk, bi, 0, 0, x, v0)
                 else:
-                    x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+                    x, v0 = blk(x, cos, sin, v0, loop_idx=0, pass_idx=0)
             final_hidden = self.final_norm(x)
         else:
             K = int(req_loops) if req_loops is not None else int(self.config.num_loops)
             K = max(1, min(K, self.config.max_loops))
             for blk in self.prelude:
-                x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+                x, v0 = blk(x, cos, sin, v0, loop_idx=0, pass_idx=0)
             x0 = x
 
             eff_aux = (
@@ -664,25 +670,6 @@ class SentinelForCausalLM(PreTrainedModel):
                 if (self.training and labels is not None and K > 1 and self.config.aux_loop_weight > 0.0)
                 else -1
             )
-
-            # Pre-cast core MoE weights once per forward pass only when grouped_mm will actually run
-            autocast_bf16 = (
-                torch.is_autocast_enabled("cuda")
-                and hasattr(torch, "get_autocast_dtype")
-                and torch.get_autocast_dtype("cuda") == torch.bfloat16
-            )
-            can_grouped_bf16 = (
-                hasattr(torch, "_grouped_mm")
-                and x.is_cuda
-                and ((x.dtype == torch.bfloat16) or autocast_bf16)
-                and torch.cuda.get_device_capability(x.device)[0] >= 8
-            )
-            core_precast: list[Optional[tuple[torch.Tensor, torch.Tensor]]] = [
-                (blk.mlp.experts_w_up.to(torch.bfloat16), blk.mlp.experts_w_down.to(torch.bfloat16))
-                if (can_grouped_bf16 and not use_ckpt and K > 1 and isinstance(blk.mlp, SentinelMoE))
-                else None
-                for blk in self.core
-            ]
 
             clamp_idx = self.config.loop_clamp_idx
             h = x0
@@ -698,7 +685,7 @@ class SentinelForCausalLM(PreTrainedModel):
                     if use_ckpt:
                         h, v0 = _ckpt_block_call(blk, bi, k, k_idx, h, v0)
                     else:
-                        h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx, precast_bf16=core_precast[bi])
+                        h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx, pass_idx=k)
                 if k == eff_aux:
                     aux_hidden = self._run_coda_hidden(h, cos, sin, v0)
 
