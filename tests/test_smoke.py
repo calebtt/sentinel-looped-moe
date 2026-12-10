@@ -364,6 +364,21 @@ def test_m1_wsd_schedule_and_dense_screen_helpers(tmp_path):
     assert child_env["NVIDIA_TF32_OVERRIDE"] == "0"
     assert child_env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
     assert child_env["CUDA_VISIBLE_DEVICES"] == "1"
+    cpu_env = build_lmeval_env(-1, {"CUDA_VISIBLE_DEVICES": "0,1"})
+    assert cpu_env["CUDA_VISIBLE_DEVICES"] == ""
+    assert cpu_env["NVIDIA_TF32_OVERRIDE"] == "0"
+
+    from scripts.eval_m1_screen import _lookup_task_res, build_lmeval_cmd, format_markdown, validate_arm_name
+    with pytest.raises(ValueError, match="commas"):
+        build_lmeval_cmd(tmp_path / "a,b", "arc_easy", 8, 1234, False, tmp_path / "out")
+    assert _lookup_task_res({"results": {"mmlu": {"acc,none": 0.5}}, "groups": {"mmlu": {"acc,none": 0.2}}}, "mmlu") == {
+        "acc,none": 0.5
+    }
+    assert _lookup_task_res({"results": {}, "groups": {"mmlu": {"acc,none": 0.2}}}, "mmlu") == {"acc,none": 0.2}
+    with pytest.raises(ValueError, match="Invalid arm name"):
+        validate_arm_name("../escape")
+    md_out = format_markdown([{"arm": "a", "holdout_bpb": 1.23456, "metrics": {**full_m, "avg_core9": 50.0}}])
+    assert "| a | 1.23456 |" in md_out and "| 50.00 |" in md_out
 
 
 def test_m1_main_cpu_kill_resume_and_legacy_muon(tmp_path, monkeypatch):
@@ -507,30 +522,48 @@ def test_m1_main_cpu_kill_resume_and_legacy_muon(tmp_path, monkeypatch):
         (out_p / "results.json").write_text(json.dumps(payload))
 
     monkeypatch.setattr(ems.subprocess, "run", _fake_subproc)
+    monkeypatch.setattr(ems.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _DummyTok()))
     eval_out = tmp_path / "eval_out"
+    prev_m, prev_c = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
     r1 = ems.eval_single_ckpt(
-        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=val_bin,
         holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=False,
     )
+    # eval_single_ckpt must not leak global TF32 flag mutations
+    assert torch.backends.cuda.matmul.allow_tf32 == prev_m
+    assert torch.backends.cudnn.allow_tf32 == prev_c
+    assert r1["holdout_loss"] > 0.0 and r1["holdout_bpb"] > 0.0
     assert len(calls) == 1
     cmd0, env0 = calls[0]
-    assert "allow_tf32 = False" in cmd0[2]
+    assert "allow_tf32 = False" in cmd0[2] and "runpy.run_module" in cmd0[2]
     assert "dtype=float32" in cmd0[cmd0.index("--model_args") + 1]
     assert env0["NVIDIA_TF32_OVERRIDE"] == "0"
     assert r1["metrics"]["mmlu"] == 45.0
     assert r1["metrics"]["avg_core9"] == 50.0
     # Second call with identical config hits cache (no new subprocess call)
     ems.eval_single_ckpt(
-        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=val_bin,
         holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=False,
     )
     assert len(calls) == 1
     # force=True bypasses cache
     ems.eval_single_ckpt(
-        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=val_bin,
         holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=True,
     )
     assert len(calls) == 2
+    # Missing core-9 metric raises RuntimeError instead of caching avg_core9=None
+    def _fake_subproc_missing(cmd, env=None, check=True):
+        out_p = tms.Path(cmd[cmd.index("--output_path") + 1])
+        out_p.mkdir(parents=True, exist_ok=True)
+        (out_p / "results.json").write_text(json.dumps({"results": {"arc_easy": {"acc_norm,none": 0.5}}}))
+
+    monkeypatch.setattr(ems.subprocess, "run", _fake_subproc_missing)
+    with pytest.raises(RuntimeError, match="missing metrics"):
+        ems.eval_single_ckpt(
+            "tiny_bad", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+            holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=True,
+        )
 
     # Verify MuonNS5 backward compatibility when legacy checkpoint param_group lacks `use_bf16`
     cfg = _tiny_cfg(num_loops=1, num_experts=0, num_prelude_layers=0, num_coda_layers=0, num_hidden_layers=2)

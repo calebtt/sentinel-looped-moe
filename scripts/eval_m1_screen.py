@@ -66,12 +66,11 @@ CORE9_KEYS: tuple[str, ...] = (
     "mmlu",
 )
 LMEVAL_IEEE_FP32_BOOTSTRAP = (
-    "import sys, torch; "
+    "import runpy, sys, torch; "
     "torch.backends.cuda.matmul.allow_tf32 = False; "
     "torch.backends.cudnn.allow_tf32 = False; "
-    "from lm_eval.__main__ import cli_evaluate; "
     "sys.argv = ['lm_eval'] + sys.argv[1:]; "
-    "cli_evaluate()"
+    "runpy.run_module('lm_eval', run_name='__main__')"
 )
 
 
@@ -163,7 +162,10 @@ def build_lmeval_env(gpu_idx: int, base_env: dict[str, str] | None = None) -> di
     """Build subprocess environment enforcing PCI_BUS_ID GPU mapping and IEEE fp32 (TF32 disabled)."""
     env = dict(os.environ if base_env is None else base_env)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    env["CUDA_VISIBLE_DEVICES"] = resolve_physical_gpu_id(gpu_idx, env.get("CUDA_VISIBLE_DEVICES"))
+    if gpu_idx < 0:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = resolve_physical_gpu_id(gpu_idx, env.get("CUDA_VISIBLE_DEVICES"))
     env["NVIDIA_TF32_OVERRIDE"] = "0"
     return env
 
@@ -210,6 +212,11 @@ def _lookup_task_res(lm_payload: dict[str, Any], task_name: str) -> dict[str, An
     return {}
 
 
+def validate_arm_name(name: str) -> None:
+    if not name or "/" in name or "\\" in name or ".." in name or name in (".",):
+        raise ValueError(f"Invalid arm name {name!r}: must be a simple directory-safe identifier")
+
+
 def eval_single_ckpt(
     name: str,
     ckpt_dir: Path,
@@ -222,9 +229,7 @@ def eval_single_ckpt(
     batch_size: int,
     force: bool = False,
 ) -> dict[str, Any]:
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-
+    validate_arm_name(name)
     arm_out = out_dir / name
     arm_out.mkdir(parents=True, exist_ok=True)
     eval_sig = _eval_config_sig(ckpt_dir, holdout_bin, holdout_seqs, seq_len, tasks, batch_size)
@@ -238,7 +243,7 @@ def eval_single_ckpt(
 
     row: dict[str, Any] = {"arm": name, "ckpt": str(ckpt_dir), "eval_config": eval_sig}
 
-    # 1. Exact IEEE fp32 holdout BPB
+    # 1. Exact IEEE fp32 holdout BPB (eval_holdout_bpb disables and restores TF32 flags in try/finally)
     if holdout_bin is not None:
         use_cuda = torch.cuda.is_available() and gpu_idx >= 0
         device = torch.device(f"cuda:{gpu_idx}" if use_cuda else "cpu")
@@ -249,6 +254,9 @@ def eval_single_ckpt(
         model = AutoModelForCausalLM.from_pretrained(ckpt_dir, trust_remote_code=True).to(
             device=device, dtype=torch.float32
         )
+        max_pos = getattr(model.config, "max_position_embeddings", None)
+        if max_pos is not None and seq_len > int(max_pos):
+            raise ValueError(f"Requested seq_len={seq_len} exceeds model max_position_embeddings={max_pos}")
         mm = np.memmap(holdout_bin, dtype=np.uint16, mode="r")
         eff_seqs = min(holdout_seqs, len(mm) // seq_len)
         if eff_seqs <= 0:
@@ -299,7 +307,9 @@ def eval_single_ckpt(
             f"was missing metrics for: {missing}"
         )
     row["metrics"] = metrics
-    res_json.write_text(json.dumps(row, indent=2))
+    tmp_json = res_json.with_suffix(".json.tmp")
+    tmp_json.write_text(json.dumps(row, indent=2))
+    os.replace(tmp_json, res_json)
     return row
 
 
@@ -330,15 +340,24 @@ def main() -> None:
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    rows = []
+    seen_names: set[str] = set()
+    parsed_ckpts: list[tuple[str, Path]] = []
     for item in args.ckpts:
         if "=" not in item:
             raise ValueError(f"Expected name=path, got {item}")
         name, path_s = item.split("=", 1)
+        validate_arm_name(name)
+        if name in seen_names:
+            raise ValueError(f"Duplicate arm name in --ckpts: {name!r}")
+        seen_names.add(name)
+        parsed_ckpts.append((name, Path(path_s)))
+
+    rows = []
+    for name, ckpt_path in parsed_ckpts:
         rows.append(
             eval_single_ckpt(
                 name=name,
-                ckpt_dir=Path(path_s),
+                ckpt_dir=ckpt_path,
                 out_dir=args.out_dir,
                 gpu_idx=args.gpu,
                 holdout_bin=args.holdout_bin,
