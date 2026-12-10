@@ -455,6 +455,7 @@ def test_m1_main_cpu_kill_resume_and_legacy_muon(tmp_path, monkeypatch):
             assert torch.equal(sd_full[k], sd_kill[k]), f"Resume weight mismatch on {k}"
         ck_full = torch.load(out_full / "ckpt_latest.pt", map_location="cpu", weights_only=False)
         ck_kill = torch.load(out_kill / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+        assert all(g.get("use_bf16") is False for g in ck_kill["opt_muon_state"]["param_groups"])
         for opt_key in ("opt_muon_state", "opt_adam_state"):
             assert set(ck_full[opt_key]["state"].keys()) == set(ck_kill[opt_key]["state"].keys())
             for pid, st1 in ck_full[opt_key]["state"].items():
@@ -552,18 +553,29 @@ def test_m1_main_cpu_kill_resume_and_legacy_muon(tmp_path, monkeypatch):
         holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=True,
     )
     assert len(calls) == 2
-    # Missing core-9 metric raises RuntimeError instead of caching avg_core9=None
+    # Missing core-9 metric raises RuntimeError AND cleans up stale lm_out so retry runs subprocess again
+    missing_calls = 0
+
     def _fake_subproc_missing(cmd, env=None, check=True):
+        nonlocal missing_calls
+        missing_calls += 1
         out_p = tms.Path(cmd[cmd.index("--output_path") + 1])
         out_p.mkdir(parents=True, exist_ok=True)
-        (out_p / "results.json").write_text(json.dumps({"results": {"arc_easy": {"acc_norm,none": 0.5}}}))
+        (out_p / "results_bad.json").write_text(json.dumps({"results": {"arc_easy": {"acc_norm,none": 0.5}}}))
 
     monkeypatch.setattr(ems.subprocess, "run", _fake_subproc_missing)
     with pytest.raises(RuntimeError, match="missing metrics"):
         ems.eval_single_ckpt(
             "tiny_bad", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
-            holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=True,
+            holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=False,
         )
+    # Second call without --force must re-run subprocess rather than reusing the broken cache dir
+    with pytest.raises(RuntimeError, match="missing metrics"):
+        ems.eval_single_ckpt(
+            "tiny_bad", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+            holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=False,
+        )
+    assert missing_calls == 2
 
     # Verify MuonNS5 backward compatibility when legacy checkpoint param_group lacks `use_bf16`
     cfg = _tiny_cfg(num_loops=1, num_experts=0, num_prelude_layers=0, num_coda_layers=0, num_hidden_layers=2)

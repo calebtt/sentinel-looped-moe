@@ -4,13 +4,16 @@
 Trains a dense SentinelForCausalLM (`num_loops=1`, `num_experts=0`) from scratch on a packed
 `uint16` token stream using Muon (NS-5, IEEE fp32 with TF32 disabled) + AdamW with a
 Warmup-Stable-Decay (WSD) schedule, atomic dual-optimizer GradScaler overflow handling,
-strict deterministic kill-resume, periodic IEEE fp32 holdout BPB evaluation, GPU thermal
+strict deterministic data-order kill-resume (bit-exact on CPU; standard Flash/MemEff SDPA
+nondeterminism applies on CUDA), periodic IEEE fp32 holdout BPB evaluation, GPU thermal
 guarding, and atomic standalone HuggingFace `save_pretrained` export for direct `lm-eval` evaluation.
 
 Note on cross-GPU comparability:
   Use the SAME `--amp-dtype` (and ideally the SAME GPU model) for all arms being directly compared.
   `--amp-dtype` is intentionally explicit (no silent `auto` switching across GPU generations), and
-  TF32 is explicitly disabled so fp32 Newton-Schulz and holdout BPB evaluations are genuine IEEE fp32.
+  TF32 is explicitly disabled (`allow_tf32=False` and `NVIDIA_TF32_OVERRIDE=0`) so fp32
+  Newton-Schulz and holdout BPB evaluations are genuine IEEE fp32. Any fp16 overflow-skipped
+  steps are tracked in `skipped_steps` in both `metrics.jsonl` and `summary.json`.
 """
 from __future__ import annotations
 
@@ -26,8 +29,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Force PCI_BUS_ID unconditionally before importing torch so parent and child processes agree on GPU order
+# Force PCI_BUS_ID and disable TF32 at the cuBLAS env level before importing torch
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
 
 import numpy as np
 import torch
@@ -680,7 +684,7 @@ def main(argv: list[str] | None = None) -> None:
                 "skipped_steps": skipped_steps,
                 "tok_per_s": round(tps, 1),
                 "gpu_temp_c": temp_c,
-                "elapsed_s": round(time.perf_counter() - t_run, 1),
+                "elapsed_s": round(prev_elapsed_s + (time.perf_counter() - t_run), 1),
             }
             with open(metrics_path, "a") as f:
                 f.write(json.dumps(rec) + "\n")

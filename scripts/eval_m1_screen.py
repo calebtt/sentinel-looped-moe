@@ -12,11 +12,11 @@ Runs:
 from __future__ import annotations
 
 import argparse
-import glob
 import hashlib
 import importlib.metadata
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -99,17 +99,20 @@ def get_lmeval_version() -> str:
 
 
 def checkpoint_content_digest(ckpt_dir: Path) -> str:
-    """Compute a deterministic SHA-256 digest over all non-hidden files in the checkpoint directory."""
+    """Compute a deterministic SHA-256 digest over all non-hidden files recursively under `ckpt_dir`."""
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory not found: {ckpt_dir}")
     h = hashlib.sha256()
     files = sorted(
-        p for p in ckpt_dir.iterdir() if p.is_file() and not p.name.startswith(".")
+        p
+        for p in ckpt_dir.rglob("*")
+        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(ckpt_dir).parts)
     )
     if not files:
         raise FileNotFoundError(f"No checkpoint files found in {ckpt_dir}")
     for p in files:
-        h.update(p.name.encode("utf-8"))
+        rel = p.relative_to(ckpt_dir).as_posix()
+        h.update(rel.encode("utf-8"))
         h.update(b"\0")
         h.update(file_sha256(p).encode("ascii"))
         h.update(b"\n")
@@ -250,6 +253,8 @@ def eval_single_ckpt(
         if use_cuda:
             torch.cuda.set_device(device)
         tok = AutoTokenizer.from_pretrained(ckpt_dir, trust_remote_code=True)
+        if hasattr(tok, "__len__") and len(tok) > 65536:
+            raise ValueError(f"Tokenizer vocab length ({len(tok)}) exceeds uint16 holdout bin capacity (65536)")
         # Cast explicitly via .to(dtype=torch.float32) for transformers 4.45+ and 5.x compatibility
         model = AutoModelForCausalLM.from_pretrained(ckpt_dir, trust_remote_code=True).to(
             device=device, dtype=torch.float32
@@ -265,25 +270,38 @@ def eval_single_ckpt(
         val_loss, val_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
         row["holdout_loss"] = round(val_loss, 5)
         row["holdout_bpb"] = round(val_bpb, 5)
+        row["holdout_eff_seqs"] = int(eff_seqs)
+        row["holdout_total_bytes"] = int(total_bytes)
         del model
         if use_cuda:
             torch.cuda.empty_cache()
 
     # 2. Exact IEEE fp32 lm-eval suite keyed by checkpoint content digest + task set + batch size
     lm_out = arm_out / f"lmeval_{lmeval_cache_key(eval_sig)}"
-    jsons = [] if force else sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
+    def _find_results_jsons(root: Path) -> list[Path]:
+        if not root.exists():
+            return []
+        return sorted(
+            p for p in root.rglob("*.json")
+            if p.is_file() and (p.name.startswith("results") or p.name == "results.json")
+        )
+
+    jsons = [] if force else _find_results_jsons(lm_out)
     if not jsons:
+        if force and lm_out.exists():
+            shutil.rmtree(lm_out, ignore_errors=True)
         env = build_lmeval_env(gpu_idx)
         use_cuda = torch.cuda.is_available() and gpu_idx >= 0
         cmd = build_lmeval_cmd(ckpt_dir, tasks, batch_size, eval_sig["seed"], use_cuda, lm_out)
         print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx} (IEEE fp32, allow_tf32=False)...", flush=True)
         subprocess.run(cmd, env=env, check=True)
-        jsons = sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
+        jsons = _find_results_jsons(lm_out)
     if not jsons:
-        raise RuntimeError(f"lm_eval produced no result JSON under {lm_out}")
+        shutil.rmtree(lm_out, ignore_errors=True)
+        raise RuntimeError(f"lm_eval produced no results*.json under {lm_out}")
 
-    latest_json = max(jsons, key=lambda p: os.path.getmtime(p))
-    lm_payload = json.loads(Path(latest_json).read_text())
+    latest_json = max(jsons, key=lambda p: p.stat().st_mtime)
+    lm_payload = json.loads(latest_json.read_text())
     metrics: dict[str, Any] = {
         "arc_e": extract_metric(_lookup_task_res(lm_payload, "arc_easy"), ("acc_norm,none", "acc,none")),
         "arc_c": extract_metric(_lookup_task_res(lm_payload, "arc_challenge"), ("acc_norm,none", "acc,none")),
@@ -302,6 +320,7 @@ def eval_single_ckpt(
     requested_set = {t.strip() for t in tasks.split(",") if t.strip()}
     if set(CORE9_TASK_NAMES).issubset(requested_set) and avg_core9 is None:
         missing = [k for k in CORE9_KEYS if metrics.get(k) is None]
+        shutil.rmtree(lm_out, ignore_errors=True)
         raise RuntimeError(
             f"All 9 core tasks were requested for {name}, but lm_eval output ({latest_json}) "
             f"was missing metrics for: {missing}"
@@ -369,8 +388,12 @@ def main() -> None:
             )
         )
     md = format_markdown(rows)
-    (args.out_dir / "M1_RESULTS.md").write_text(md)
-    (args.out_dir / "m1_results.json").write_text(json.dumps(rows, indent=2))
+    tmp_md = args.out_dir / ".M1_RESULTS.md.tmp"
+    tmp_md.write_text(md)
+    os.replace(tmp_md, args.out_dir / "M1_RESULTS.md")
+    tmp_js = args.out_dir / ".m1_results.json.tmp"
+    tmp_js.write_text(json.dumps(rows, indent=2))
+    os.replace(tmp_js, args.out_dir / "m1_results.json")
     print("\n" + md, flush=True)
 
 
