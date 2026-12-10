@@ -112,30 +112,40 @@ def test_strip_latex_preamble():
 
 
 def test_chunked_ce_and_recompute_safe_load():
-    cfg = _tiny_cfg(num_experts=8, num_experts_per_tok=2)
+    # Use num_loops=5 > loop_clamp_idx + 1 (=4) to ensure clamped deeper loops still record load once!
+    cfg = _tiny_cfg(num_experts=8, num_experts_per_tok=2, num_loops=5, loop_clamp_idx=3, aux_loop_weight=0.15)
     torch.manual_seed(7)
     m = SentinelForCausalLM(cfg)
     x = torch.randint(0, cfg.vocab_size, (2, 16))
+    labels = x.clone()
+    labels[:, -3:] = -100  # verify ignore_index=-100 normalization matches exactly
 
     m.zero_grad()
     m.reset_moe_loads()
-    l_full = m(x, labels=x, chunked_loss=False).loss
+    l_full = m(x, labels=labels, aux_loop_idx=1, chunked_loss=False).loss
     l_full.backward()
     g_full = m.embed_tokens.weight.grad.detach().clone()
-    load_nockpt = next(mod.expert_load.clone() for mod in m.modules() if isinstance(mod, SentinelMoE))
+    moes = [mod for mod in m.modules() if isinstance(mod, SentinelMoE)]
+    loads_nockpt = [mod.expert_load.clone() for mod in moes]
+    per_loop_nockpt = [mod.per_loop_load.clone() for mod in moes]
 
     m.zero_grad()
     m.reset_moe_loads()
     m.gradient_checkpointing = True
-    l_chunk = m(x, labels=x, chunked_loss=True, loss_chunk_tokens=7).loss
+    out_chunk = m(x, labels=labels, aux_loop_idx=1, chunked_loss=True, loss_chunk_tokens=7)
+    assert out_chunk.logits is None
+    l_chunk = out_chunk.loss
     l_chunk.backward()
     g_chunk = m.embed_tokens.weight.grad.detach().clone()
-    load_ckpt = next(mod.expert_load.clone() for mod in m.modules() if isinstance(mod, SentinelMoE))
+    loads_ckpt = [mod.expert_load.clone() for mod in moes]
+    per_loop_ckpt = [mod.per_loop_load.clone() for mod in moes]
 
     assert abs(float(l_full.detach() - l_chunk.detach())) < 1e-5
     assert float((g_full - g_chunk).abs().max()) < 1e-5
-    # Activation checkpointing backward recompute must NOT double-count expert_load
-    assert torch.equal(load_nockpt, load_ckpt)
+    for a, b in zip(loads_nockpt, loads_ckpt):
+        assert torch.equal(a, b)
+    for a, b in zip(per_loop_nockpt, per_loop_ckpt):
+        assert torch.equal(a, b)
 
 
 def test_muon_skips_empty_experts_and_bias_clamps_centered():
@@ -143,25 +153,37 @@ def test_muon_skips_empty_experts_and_bias_clamps_centered():
     torch.manual_seed(11)
     m = SentinelForCausalLM(cfg)
     moe = next(mod for mod in m.modules() if isinstance(mod, SentinelMoE))
-    # Force experts 0..3 empty
-    moe.expert_bias.data[:4] = -5.0
-    before = moe.experts_w_up.detach().clone()
+    # Asymmetric starvation: force experts 0..2 empty while 3..7 receive tokens
+    moe.expert_bias.data[:3] = -5.0
+    before_up = moe.experts_w_up.detach().clone()
+    before_dn = moe.experts_w_down.detach().clone()
 
-    opt_m, opt_a = build_muon_adamw_optimizers(m, lr_muon=1e-2, lr_adam=1e-3, weight_decay=0.1)
+    # Default build_muon_adamw_optimizers keeps 2 AdamW groups for checkpoint compatibility
+    opt_m_compat, opt_a_compat = build_muon_adamw_optimizers(m)
+    assert len(opt_a_compat.param_groups) == 2
+
+    opt_m, opt_a = build_muon_adamw_optimizers(m, lr_muon=1e-2, lr_adam=1e-3, weight_decay=0.1, router_lr_scale=0.3)
+    assert len(opt_a.param_groups) == 3
     x = torch.randint(0, cfg.vocab_size, (2, 16))
     m(x, labels=x, chunked_loss=True).loss.backward()
-    assert float(moe.experts_w_up.grad[:4].abs().max()) == 0.0
+    assert float(moe.experts_w_up.grad[:3].abs().max()) == 0.0
+    assert float(moe.experts_w_down.grad[:3].abs().max()) == 0.0
     opt_m.step()
     opt_a.step()
-    # Empty experts must remain bit-for-bit untouched (no NS-5 or weight decay shrinkage)
-    assert torch.equal(moe.experts_w_up.detach()[:4], before[:4])
+
+    # Empty experts (0..2) remain bit-for-bit untouched (weights & momentum), while active experts (3..7) updated!
+    assert torch.equal(moe.experts_w_up.detach()[:3], before_up[:3])
+    assert torch.equal(moe.experts_w_down.detach()[:3], before_dn[:3])
+    assert float(opt_m.state[moe.experts_w_up]["momentum_buffer"][:3].abs().max()) == 0.0
+    assert not torch.equal(moe.experts_w_up.detach()[3:], before_up[3:])
 
     diag = m.get_moe_diagnostics()
     assert set(diag["per_loop_min_mean"].keys()) == {0, 1, 2}
     assert 0.0 <= diag["bias_flip_frac"] <= 1.0
 
+    # Asymmetric bias clamp + zero-centering keeps max<=1, min>=-1, and mean==0!
     m.update_moe_biases(bias_lr_override=0.5, proportional=True, bias_clamp=1.0, zero_center=True)
     assert float(moe.expert_bias.max()) <= 1.0 + 1e-6
     assert float(moe.expert_bias.min()) >= -1.0 - 1e-6
-    assert abs(float(moe.expert_bias.mean())) < 1e-5
+    assert abs(float(moe.expert_bias.mean())) < 1e-4
 

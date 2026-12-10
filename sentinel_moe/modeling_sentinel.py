@@ -222,7 +222,6 @@ class SentinelMoE(nn.Module):
         )
         self.register_buffer("_bias_flip_num", torch.zeros((), dtype=torch.float32), persistent=False)
         self.register_buffer("_bias_flip_den", torch.zeros((), dtype=torch.float32), persistent=False)
-        self._precast_bf16: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
     def _act(self, h: torch.Tensor) -> torch.Tensor:
         if self.act_type == "relu2":
@@ -234,6 +233,7 @@ class SentinelMoE(nn.Module):
         x: torch.Tensor,
         loop_idx: int = 0,
         record_load: bool = True,
+        precast_bf16: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         B, T, D = x.shape
         N = B * T
@@ -263,9 +263,7 @@ class SentinelMoE(nn.Module):
                 self.expert_load.add_(c_f32)
                 if 0 <= loop_idx < self.per_loop_load.size(0):
                     self.per_loop_load[loop_idx].add_(c_f32)
-                # Track bias-dominance flip rate vs unbiased top-k selection
                 _, raw_topk = torch.topk(scores.detach(), k=self.top_k, dim=-1)
-                # Compare unordered sets of selected experts per token
                 matches = (topk_idx.unsqueeze(-1) == raw_topk.unsqueeze(-2)).any(dim=-1)
                 self._bias_flip_num.add_((~matches).float().sum())
                 self._bias_flip_den.add_(float(topk_idx.numel()))
@@ -273,9 +271,12 @@ class SentinelMoE(nn.Module):
         x_sorted = x_flat[tok_idx]
         w_sorted = topk_weights.reshape(-1)[order].unsqueeze(-1)
 
-        in_bf16 = (x.dtype == torch.bfloat16) or (
-            torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        autocast_bf16 = (
+            torch.is_autocast_enabled("cuda")
+            and hasattr(torch, "get_autocast_dtype")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
         )
+        in_bf16 = (x.dtype == torch.bfloat16) or autocast_bf16
         use_grouped = (
             hasattr(torch, "_grouped_mm")
             and x.is_cuda
@@ -285,8 +286,8 @@ class SentinelMoE(nn.Module):
 
         if use_grouped:
             offs = counts.cumsum(0, dtype=torch.int32)
-            if self._precast_bf16 is not None:
-                w_up_bf16, w_dn_bf16 = self._precast_bf16
+            if precast_bf16 is not None:
+                w_up_bf16, w_dn_bf16 = precast_bf16
             else:
                 w_up_bf16 = self.experts_w_up.to(torch.bfloat16)
                 w_dn_bf16 = self.experts_w_down.to(torch.bfloat16)
@@ -331,11 +332,12 @@ class SentinelBlock(nn.Module):
         v0: Optional[torch.Tensor],
         loop_idx: int = 0,
         record_load: bool = True,
+        precast_bf16: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         attn_out, v0_out = self.attn(self.norm1(x), cos, sin, v0, loop_idx=loop_idx)
         x = x + attn_out
         if self.use_moe:
-            x = x + self.mlp(self.norm2(x), loop_idx=loop_idx, record_load=record_load)
+            x = x + self.mlp(self.norm2(x), loop_idx=loop_idx, record_load=record_load, precast_bf16=precast_bf16)
         else:
             x = x + self.mlp(self.norm2(x))
         return x, v0_out
@@ -472,11 +474,16 @@ class SentinelForCausalLM(PreTrainedModel):
     def update_moe_biases(
         self,
         bias_lr_override: Optional[float] = None,
-        proportional: bool = True,
-        bias_clamp: Optional[float] = 1.0,
-        zero_center: bool = True,
+        proportional: bool = False,
+        bias_clamp: Optional[float] = None,
+        zero_center: bool = False,
     ) -> tuple[float, float]:
-        """Aux-loss-free expert load-balancing bias update; returns (max/mean, min/mean)."""
+        """Aux-loss-free expert load-balancing bias update; returns (max/mean, min/mean).
+
+        Defaults preserve historical sign-update behavior (`proportional=False, zero_center=False, bias_clamp=None`).
+        For long runs, opt in to `proportional=True, bias_clamp=1.0, zero_center=True` (clamps then re-centers
+        so the clamped mean stays zero without exceeding `[-bias_clamp, bias_clamp]` spread).
+        """
         max_ratios, min_ratios = [], []
         for m in self.modules():
             if isinstance(m, SentinelMoE):
@@ -489,9 +496,22 @@ class SentinelForCausalLM(PreTrainedModel):
                     else:
                         delta = torch.sign(mean_l - m.expert_load)
                     m.expert_bias.add_(blr * delta)
-                    if zero_center:
+                    if zero_center and bias_clamp is not None:
+                        lim = float(bias_clamp)
+                        # Exact Euclidean projection onto {mean(b)=0} ∩ [-lim, lim]^E via 1D bisection
+                        b = m.expert_bias.data
+                        lo = (-lim - b.max()).item()
+                        hi = (lim - b.min()).item()
+                        for _ in range(28):
+                            mid = 0.5 * (lo + hi)
+                            if float((b + mid).clamp(-lim, lim).mean().item()) < 0.0:
+                                lo = mid
+                            else:
+                                hi = mid
+                        b.add_(0.5 * (lo + hi)).clamp_(-lim, lim)
+                    elif zero_center:
                         m.expert_bias.sub_(m.expert_bias.mean())
-                    if bias_clamp is not None:
+                    elif bias_clamp is not None:
                         m.expert_bias.clamp_(-float(bias_clamp), float(bias_clamp))
                     max_ratios.append(float((m.expert_load.max() / (mean_l + 1e-6)).item()))
                     min_ratios.append(float((m.expert_load.min() / (mean_l + 1e-6)).item()))
@@ -595,6 +615,9 @@ class SentinelForCausalLM(PreTrainedModel):
         loss_chunk_tokens: int = 2048,
         **kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
+        """Forward pass. When `chunked_loss=True` and `labels` is provided, computes exact token-normalized
+        cross-entropy in `loss_chunk_tokens`-sized chunks and returns `logits=None` to save VRAM.
+        """
         _, T = input_ids.shape
         x = self.embed_tokens(input_ids)
         cos, sin = self.rope.get(T, x.device, x.dtype)
@@ -605,20 +628,28 @@ class SentinelForCausalLM(PreTrainedModel):
         use_ckpt = bool(self.gradient_checkpointing and self.training)
         seen_ckpt_passes: set[tuple[int, int]] = set()
 
-        def _ckpt_block_call(blk: SentinelBlock, blk_id: int, loop_i: int, h_in: torch.Tensor, v0_in: Optional[torch.Tensor]):
+        def _ckpt_block_call(
+            blk: SentinelBlock,
+            blk_id: int,
+            raw_pass_idx: int,
+            clamped_loop_idx: int,
+            h_in: torch.Tensor,
+            v0_in: Optional[torch.Tensor],
+        ):
             def _fn(h_arg: torch.Tensor, v0_arg: Optional[torch.Tensor]):
-                key = (blk_id, loop_i)
+                # Key on raw_pass_idx (NOT clamped_loop_idx) so K > loop_clamp_idx + 1 records every real pass once
+                key = (blk_id, raw_pass_idx)
                 first_call = key not in seen_ckpt_passes
                 if first_call:
                     seen_ckpt_passes.add(key)
-                return blk(h_arg, cos, sin, v0_arg, loop_idx=loop_i, record_load=first_call)
+                return blk(h_arg, cos, sin, v0_arg, loop_idx=clamped_loop_idx, record_load=first_call)
 
             return torch.utils.checkpoint.checkpoint(_fn, h_in, v0_in, use_reentrant=False)
 
         if not self.is_looped:
             for bi, blk in enumerate(self.layers):
                 if use_ckpt:
-                    x, v0 = _ckpt_block_call(blk, bi, 0, x, v0)
+                    x, v0 = _ckpt_block_call(blk, bi, 0, 0, x, v0)
                 else:
                     x, v0 = blk(x, cos, sin, v0, loop_idx=0)
             final_hidden = self.final_norm(x)
@@ -635,42 +666,37 @@ class SentinelForCausalLM(PreTrainedModel):
                 else -1
             )
 
-            # Pre-cast core MoE weights once per forward pass (avoids K redundant bf16 weight copies)
-            precast_moes: list[SentinelMoE] = []
-            in_bf16_cuda = x.is_cuda and (
-                (x.dtype == torch.bfloat16)
-                or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16)
+            # Pre-cast core MoE weights once per forward pass as local variables (reentrant, zero module mutation)
+            autocast_bf16 = (
+                torch.is_autocast_enabled("cuda")
+                and hasattr(torch, "get_autocast_dtype")
+                and torch.get_autocast_dtype("cuda") == torch.bfloat16
             )
-            if in_bf16_cuda and not use_ckpt and K > 1:
-                for blk in self.core:
-                    if isinstance(blk.mlp, SentinelMoE):
-                        blk.mlp._precast_bf16 = (
-                            blk.mlp.experts_w_up.to(torch.bfloat16),
-                            blk.mlp.experts_w_down.to(torch.bfloat16),
-                        )
-                        precast_moes.append(blk.mlp)
+            in_bf16_cuda = x.is_cuda and ((x.dtype == torch.bfloat16) or autocast_bf16)
+            core_precast: list[Optional[tuple[torch.Tensor, torch.Tensor]]] = [
+                (blk.mlp.experts_w_up.to(torch.bfloat16), blk.mlp.experts_w_down.to(torch.bfloat16))
+                if (in_bf16_cuda and not use_ckpt and K > 1 and isinstance(blk.mlp, SentinelMoE))
+                else None
+                for blk in self.core
+            ]
 
             clamp_idx = self.config.loop_clamp_idx
             h = x0
-            try:
-                for k in range(K):
-                    k_idx = min(k, clamp_idx) if clamp_idx is not None else k
-                    step_vec = self.loop_emb.weight[k_idx].to(h.dtype).view(1, 1, -1)
-                    if k == 0:
-                        h = h + step_vec
+            for k in range(K):
+                k_idx = min(k, clamp_idx) if clamp_idx is not None else k
+                step_vec = self.loop_emb.weight[k_idx].to(h.dtype).view(1, 1, -1)
+                if k == 0:
+                    h = h + step_vec
+                else:
+                    alpha = torch.sigmoid(self.inject_logits[k_idx]).to(h.dtype)
+                    h = self.inject_norm(h + alpha * x0) + step_vec
+                for bi, blk in enumerate(self.core):
+                    if use_ckpt:
+                        h, v0 = _ckpt_block_call(blk, bi, k, k_idx, h, v0)
                     else:
-                        alpha = torch.sigmoid(self.inject_logits[k_idx]).to(h.dtype)
-                        h = self.inject_norm(h + alpha * x0) + step_vec
-                    for bi, blk in enumerate(self.core):
-                        if use_ckpt:
-                            h, v0 = _ckpt_block_call(blk, bi, k_idx, h, v0)
-                        else:
-                            h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx)
-                    if k == eff_aux:
-                        aux_hidden = self._run_coda_hidden(h, cos, sin, v0)
-            finally:
-                for moe in precast_moes:
-                    moe._precast_bf16 = None
+                        h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx, precast_bf16=core_precast[bi])
+                if k == eff_aux:
+                    aux_hidden = self._run_coda_hidden(h, cos, sin, v0)
 
             final_hidden = self._run_coda_hidden(h, cos, sin, v0)
 

@@ -56,21 +56,27 @@ Then list findings in priority order (`[P0]` blocker, `[P1]` important, `[P2]` m
 
 
 def run_capture(cmd: list[str], cwd: Path, stdin_text: str | None = None, timeout: int = 300) -> tuple[int, str]:
-    p = subprocess.run(
-        cmd,
+    kwargs = dict(
         cwd=str(cwd),
-        input=stdin_text,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         timeout=timeout,
     )
+    if stdin_text is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = stdin_text
+    p = subprocess.run(cmd, **kwargs)
     return p.returncode, p.stdout
 
 
 def extract_verdict(text: str) -> str:
-    m = re.search(r"VERDICT:\s*(APPROVE|REQUEST_CHANGES)", text)
-    return m.group(1) if m else "UNKNOWN"
+    m = re.match(r"^\s*`?VERDICT:\s*(APPROVE|REQUEST_CHANGES)`?", text.strip())
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(?m)^`?VERDICT:\s*(APPROVE|REQUEST_CHANGES)`?\s*$", text)
+    return m2.group(1) if m2 else "UNKNOWN"
 
 
 def clean_cli_noise(text: str) -> str:
@@ -96,7 +102,7 @@ def run_grok(
         cmd += ["-r", session_id]
         if fork_session:
             cmd += ["--fork-session"]
-    cmd += ["--always-approve", "--no-subagents", "--no-plan", "--prompt-file", str(prompt_file)]
+    cmd += ["--permission-mode", "plan", "--no-subagents", "--prompt-file", str(prompt_file)]
     try:
         rc, out = run_capture(cmd, cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -158,7 +164,9 @@ def main() -> None:
             raise RuntimeError(f"gh pr diff failed: {diff_text}")
     else:
         ref_label = args.diff
-        rc, pr_context = run_capture(["git", "log", "--oneline", args.diff], cwd=cwd)
+        rc_log, pr_context = run_capture(["git", "log", "--oneline", args.diff], cwd=cwd)
+        if rc_log != 0:
+            raise RuntimeError(f"git log failed: {pr_context}")
         rc, diff_text = run_capture(["git", "diff", args.diff], cwd=cwd)
         if rc != 0:
             raise RuntimeError(f"git diff failed: {diff_text}")
@@ -221,7 +229,8 @@ def main() -> None:
         comment = f"## {badge} {name} Review — `{verdict}` ({dt:.1f}s)\n\n{body}\n"
         combined_parts.append(comment)
         if args.post_to_github and args.pr is not None:
-            rc, cout = run_capture(["gh", "pr", "comment", str(args.pr), "--body", comment], cwd=cwd)
+            gh_body = comment if len(comment) <= 60000 else (comment[:59950] + "\n\n... [truncated for GitHub comment limit]")
+            rc, cout = run_capture(["gh", "pr", "comment", str(args.pr), "--body", gh_body], cwd=cwd)
             if rc != 0:
                 print(f"  [WARN] failed to post {name} comment to PR #{args.pr}: {cout}", flush=True)
             else:
