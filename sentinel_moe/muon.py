@@ -84,8 +84,9 @@ class MuonNS5(Optimizer):
 
                 if p.ndim == 3:
                     # Branchless, zero-host-sync mask: inactive experts (grad == 0) keep weights & momentum untouched.
+                    # Uses (g != 0) rather than (g.abs() > 0) so NaN gradients remain active (NaN != 0 is True) and surface!
                     # Note: momentum of inactive experts is intentionally frozen until tokens route to them again.
-                    active_mask = (g.abs().amax(dim=(-2, -1), keepdim=True) > 0)
+                    active_mask = (g != 0).any(dim=(-2, -1), keepdim=True)
                     new_buf = buf.mul(beta).add_(g)
                     buf.copy_(torch.where(active_mask, new_buf, buf))
                     u = g.add(buf, alpha=beta) if nesterov else buf

@@ -498,16 +498,15 @@ class SentinelForCausalLM(PreTrainedModel):
                     m.expert_bias.add_(blr * delta)
                     if zero_center and bias_clamp is not None:
                         lim = float(bias_clamp)
-                        # Exact Euclidean projection onto {mean(b)=0} ∩ [-lim, lim]^E via 1D bisection
+                        # Exact branchless Euclidean projection onto {mean(b)=0} ∩ [-lim, lim]^E (zero host syncs)
                         b = m.expert_bias.data
-                        lo = (-lim - b.max()).item()
-                        hi = (lim - b.min()).item()
+                        lo = -lim - b.max()
+                        hi = lim - b.min()
                         for _ in range(28):
                             mid = 0.5 * (lo + hi)
-                            if float((b + mid).clamp(-lim, lim).mean().item()) < 0.0:
-                                lo = mid
-                            else:
-                                hi = mid
+                            cond = (b + mid).clamp(-lim, lim).mean() < 0.0
+                            lo = torch.where(cond, mid, lo)
+                            hi = torch.where(cond, hi, mid)
                         b.add_(0.5 * (lo + hi)).clamp_(-lim, lim)
                     elif zero_center:
                         m.expert_bias.sub_(m.expert_bias.mean())
@@ -666,16 +665,21 @@ class SentinelForCausalLM(PreTrainedModel):
                 else -1
             )
 
-            # Pre-cast core MoE weights once per forward pass as local variables (reentrant, zero module mutation)
+            # Pre-cast core MoE weights once per forward pass only when grouped_mm will actually run
             autocast_bf16 = (
                 torch.is_autocast_enabled("cuda")
                 and hasattr(torch, "get_autocast_dtype")
                 and torch.get_autocast_dtype("cuda") == torch.bfloat16
             )
-            in_bf16_cuda = x.is_cuda and ((x.dtype == torch.bfloat16) or autocast_bf16)
+            can_grouped_bf16 = (
+                hasattr(torch, "_grouped_mm")
+                and x.is_cuda
+                and ((x.dtype == torch.bfloat16) or autocast_bf16)
+                and torch.cuda.get_device_capability(x.device)[0] >= 8
+            )
             core_precast: list[Optional[tuple[torch.Tensor, torch.Tensor]]] = [
                 (blk.mlp.experts_w_up.to(torch.bfloat16), blk.mlp.experts_w_down.to(torch.bfloat16))
-                if (in_bf16_cuda and not use_ckpt and K > 1 and isinstance(blk.mlp, SentinelMoE))
+                if (can_grouped_bf16 and not use_ckpt and K > 1 and isinstance(blk.mlp, SentinelMoE))
                 else None
                 for blk in self.core
             ]

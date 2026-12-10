@@ -90,6 +90,7 @@ def run_grok(
     cwd: Path,
     grok_bin: str,
     grok_model: str,
+    reasoning_effort: str,
     session_id: str | None,
     fork_session: bool,
     timeout: int,
@@ -98,11 +99,20 @@ def run_grok(
     cmd = [grok_bin]
     if grok_model:
         cmd += ["-m", grok_model]
+    if reasoning_effort:
+        cmd += ["--reasoning-effort", reasoning_effort]
     if session_id:
         cmd += ["-r", session_id]
         if fork_session:
             cmd += ["--fork-session"]
-    cmd += ["--permission-mode", "plan", "--no-subagents", "--prompt-file", str(prompt_file)]
+    # Restrict to read-only inspection tools only (no Bash/Write/Edit) + auto-approve so headless review never blocks
+    cmd += [
+        "--tools", "Read,Grep,Glob",
+        "--always-approve",
+        "--no-subagents",
+        "--no-plan",
+        "--prompt-file", str(prompt_file),
+    ]
     try:
         rc, out = run_capture(cmd, cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -138,13 +148,14 @@ def main() -> None:
     ap.add_argument("--test-cmd", default="", help="Optional test command to run and attach output")
     ap.add_argument("--grok-bin", default=os.environ.get("GROK_BIN", shutil.which("grok") or "grok"))
     ap.add_argument("--grok-model", default=os.environ.get("GROK_REVIEW_MODEL", "grok-4.7-build-fast"))
+    ap.add_argument("--grok-effort", default=os.environ.get("GROK_REVIEW_EFFORT", "high"))
     ap.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN", shutil.which("claude") or "claude"))
     ap.add_argument("--grok-session", default=os.environ.get("GROK_REVIEW_SESSION", ""))
     ap.add_argument("--fork-grok-session", action="store_true", help="Pass --fork-session when resuming a warm Grok session")
     ap.add_argument("--claude-session", default=os.environ.get("CLAUDE_REVIEW_SESSION", ""))
     ap.add_argument("--post-to-github", action="store_true", help="Post each model review as a GitHub PR comment")
     ap.add_argument("--out", default="", help="Optional path to save combined markdown review")
-    ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--timeout", type=int, default=900, help="Per-reviewer timeout in seconds (default: 900 for high reasoning)")
     args = ap.parse_args()
 
     cwd = Path(args.repo).resolve()
@@ -159,9 +170,14 @@ def main() -> None:
         )
         if rc != 0:
             raise RuntimeError(f"gh pr view failed: {pr_context}")
-        rc, diff_text = run_capture(["gh", "pr", "diff", str(args.pr)], cwd=cwd)
-        if rc != 0:
-            raise RuntimeError(f"gh pr diff failed: {diff_text}")
+        # Prefer local three-dot git diff against baseRefName to avoid GitHub API diff cache lag right after push
+        rc_b, base_ref = run_capture(["gh", "pr", "view", str(args.pr), "--json", "baseRefName", "-q", ".baseRefName"], cwd=cwd)
+        base_name = base_ref.strip() if rc_b == 0 and base_ref.strip() else "main"
+        rc_d, diff_text = run_capture(["git", "diff", f"{base_name}...HEAD"], cwd=cwd)
+        if rc_d != 0 or not diff_text.strip():
+            rc, diff_text = run_capture(["gh", "pr", "diff", str(args.pr)], cwd=cwd)
+            if rc != 0:
+                raise RuntimeError(f"gh pr diff failed: {diff_text}")
     else:
         ref_label = args.diff
         rc_log, pr_context = run_capture(["git", "log", "--oneline", args.diff], cwd=cwd)
@@ -180,9 +196,11 @@ def main() -> None:
         rc, test_output = run_capture(["bash", "-lc", args.test_cmd], cwd=cwd)
         test_output = f"(exit={rc})\n{test_output.strip()}"
 
-    # Keep prompt bounded for very large diffs
+    # Keep prompt bounded for very large diffs, cutting cleanly on file boundary
     if len(diff_text) > 45000:
-        diff_text = diff_text[:45000] + "\n... [diff truncated at 45,000 chars] ..."
+        cut = diff_text.rfind("\ndiff --git ", 0, 45000)
+        cut = cut if cut > 0 else 45000
+        diff_text = diff_text[:cut] + "\n... [diff truncated cleanly at file boundary] ..."
 
     prompt_text = REVIEW_TEMPLATE.format(
         repo_name=repo_name,
@@ -207,6 +225,7 @@ def main() -> None:
                     cwd,
                     args.grok_bin,
                     args.grok_model,
+                    args.grok_effort,
                     args.grok_session or None,
                     args.fork_grok_session,
                     args.timeout,
