@@ -80,13 +80,29 @@ class MuonNS5(Optimizer):
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(g)
                 buf = state["momentum_buffer"]
-                buf.mul_(beta).add_(g)
-                u = g.add(buf, alpha=beta) if nesterov else buf
-                orth = zeropower_via_newtonschulz5(u, steps=ns_steps, use_bf16=use_bf16)
                 scale = 0.2 * math.sqrt(max(p.size(-2), p.size(-1)))
-                if wd > 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.add_(orth.to(p.dtype), alpha=-lr * scale)
+
+                if p.ndim == 3:
+                    # Skip NS-5 and weight decay on empty experts (grad == 0) so starved experts keep intact weights
+                    active = g.abs().amax(dim=(-2, -1)) > 0
+                    if not bool(active.any().item()):
+                        continue
+                    g_a = g[active]
+                    b_a = buf[active].mul(beta).add_(g_a)
+                    buf[active] = b_a
+                    u_a = g_a.add(b_a, alpha=beta) if nesterov else b_a
+                    orth_a = zeropower_via_newtonschulz5(u_a, steps=ns_steps, use_bf16=use_bf16)
+                    p_a = p[active]
+                    if wd > 0.0:
+                        p_a = p_a * (1.0 - lr * wd)
+                    p[active] = p_a.add(orth_a.to(p.dtype), alpha=-lr * scale)
+                else:
+                    buf.mul_(beta).add_(g)
+                    u = g.add(buf, alpha=beta) if nesterov else buf
+                    orth = zeropower_via_newtonschulz5(u, steps=ns_steps, use_bf16=use_bf16)
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(orth.to(p.dtype), alpha=-lr * scale)
         return loss
 
 
@@ -95,10 +111,12 @@ def build_muon_adamw_optimizers(
     lr_muon: float = 3e-3,
     lr_adam: float = 1.5e-3,
     weight_decay: float = 0.1,
+    router_lr_scale: float = 0.3,
 ) -> tuple[MuonNS5, torch.optim.AdamW]:
     """Partition model parameters into 2D/3D hidden matrices (Muon NS-5) vs rest (AdamW)."""
     muon_params = []
     adam_decay = []
+    adam_router = []
     adam_nodecay = []
     seen: set[int] = set()
     for name, p in model.named_parameters():
@@ -116,18 +134,25 @@ def build_muon_adamw_optimizers(
             muon_params.append(p)
         elif p.ndim >= 2 and not is_emb_or_head:
             adam_decay.append(p)
-        elif ("embed" in name) or ("lm_head" in name) or ("router" in name):
+        elif "router" in name:
+            adam_router.append(p)
+        elif ("embed" in name) or ("lm_head" in name):
             adam_decay.append(p)
         else:
             adam_nodecay.append(p)
 
     opt_muon = MuonNS5(muon_params, lr=lr_muon, momentum=0.95, nesterov=True, weight_decay=weight_decay, ns_steps=5)
     use_fused = torch.cuda.is_available()
+    adam_groups = [
+        {"params": adam_decay, "weight_decay": weight_decay, "lr": lr_adam, "group_name": "decay"},
+        {"params": adam_nodecay, "weight_decay": 0.0, "lr": lr_adam, "group_name": "nodecay"},
+    ]
+    if adam_router:
+        adam_groups.append(
+            {"params": adam_router, "weight_decay": 0.0, "lr": lr_adam * router_lr_scale, "group_name": "router"}
+        )
     opt_adam = torch.optim.AdamW(
-        [
-            {"params": adam_decay, "weight_decay": weight_decay},
-            {"params": adam_nodecay, "weight_decay": 0.0},
-        ],
+        adam_groups,
         lr=lr_adam,
         betas=(0.9, 0.95),
         fused=use_fused,

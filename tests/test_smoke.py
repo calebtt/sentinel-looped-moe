@@ -109,3 +109,59 @@ def test_strip_latex_preamble():
     assert "\\documentclass" not in stripped
     plain = "Regular math problem: find all primes p."
     assert strip_latex_preamble(plain) == plain
+
+
+def test_chunked_ce_and_recompute_safe_load():
+    cfg = _tiny_cfg(num_experts=8, num_experts_per_tok=2)
+    torch.manual_seed(7)
+    m = SentinelForCausalLM(cfg)
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+
+    m.zero_grad()
+    m.reset_moe_loads()
+    l_full = m(x, labels=x, chunked_loss=False).loss
+    l_full.backward()
+    g_full = m.embed_tokens.weight.grad.detach().clone()
+    load_nockpt = next(mod.expert_load.clone() for mod in m.modules() if isinstance(mod, SentinelMoE))
+
+    m.zero_grad()
+    m.reset_moe_loads()
+    m.gradient_checkpointing = True
+    l_chunk = m(x, labels=x, chunked_loss=True, loss_chunk_tokens=7).loss
+    l_chunk.backward()
+    g_chunk = m.embed_tokens.weight.grad.detach().clone()
+    load_ckpt = next(mod.expert_load.clone() for mod in m.modules() if isinstance(mod, SentinelMoE))
+
+    assert abs(float(l_full.detach() - l_chunk.detach())) < 1e-5
+    assert float((g_full - g_chunk).abs().max()) < 1e-5
+    # Activation checkpointing backward recompute must NOT double-count expert_load
+    assert torch.equal(load_nockpt, load_ckpt)
+
+
+def test_muon_skips_empty_experts_and_bias_clamps_centered():
+    cfg = _tiny_cfg(num_experts=8, num_experts_per_tok=2)
+    torch.manual_seed(11)
+    m = SentinelForCausalLM(cfg)
+    moe = next(mod for mod in m.modules() if isinstance(mod, SentinelMoE))
+    # Force experts 0..3 empty
+    moe.expert_bias.data[:4] = -5.0
+    before = moe.experts_w_up.detach().clone()
+
+    opt_m, opt_a = build_muon_adamw_optimizers(m, lr_muon=1e-2, lr_adam=1e-3, weight_decay=0.1)
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+    m(x, labels=x, chunked_loss=True).loss.backward()
+    assert float(moe.experts_w_up.grad[:4].abs().max()) == 0.0
+    opt_m.step()
+    opt_a.step()
+    # Empty experts must remain bit-for-bit untouched (no NS-5 or weight decay shrinkage)
+    assert torch.equal(moe.experts_w_up.detach()[:4], before[:4])
+
+    diag = m.get_moe_diagnostics()
+    assert set(diag["per_loop_min_mean"].keys()) == {0, 1, 2}
+    assert 0.0 <= diag["bias_flip_frac"] <= 1.0
+
+    m.update_moe_biases(bias_lr_override=0.5, proportional=True, bias_clamp=1.0, zero_center=True)
+    assert float(moe.expert_bias.max()) <= 1.0 + 1e-6
+    assert float(moe.expert_bias.min()) >= -1.0 - 1e-6
+    assert abs(float(moe.expert_bias.mean())) < 1e-5
+
