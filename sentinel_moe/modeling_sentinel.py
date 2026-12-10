@@ -215,13 +215,25 @@ class SentinelMoE(nn.Module):
 
         self.expert_bias = nn.Parameter(torch.zeros(self.num_experts, dtype=torch.float32), requires_grad=False)
         self.register_buffer("expert_load", torch.zeros(self.num_experts, dtype=torch.float32), persistent=False)
+        self.register_buffer(
+            "per_loop_load",
+            torch.zeros(config.max_loops, self.num_experts, dtype=torch.float32),
+            persistent=False,
+        )
+        self.register_buffer("_bias_flip_num", torch.zeros((), dtype=torch.float32), persistent=False)
+        self.register_buffer("_bias_flip_den", torch.zeros((), dtype=torch.float32), persistent=False)
 
     def _act(self, h: torch.Tensor) -> torch.Tensor:
         if self.act_type == "relu2":
             return _relu2_safe(h)
         return F.gelu(h)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        loop_idx: int = 0,
+        record_load: bool = True,
+    ) -> torch.Tensor:
         B, T, D = x.shape
         N = B * T
         x_flat = x.reshape(N, D)
@@ -244,16 +256,26 @@ class SentinelMoE(nn.Module):
         tok_idx = order // self.top_k
         counts = torch.bincount(sorted_e, minlength=self.num_experts)
 
-        if self.training:
+        if self.training and record_load:
             with torch.no_grad():
-                self.expert_load.add_(counts.to(torch.float32))
+                c_f32 = counts.to(torch.float32)
+                self.expert_load.add_(c_f32)
+                if 0 <= loop_idx < self.per_loop_load.size(0):
+                    self.per_loop_load[loop_idx].add_(c_f32)
+                _, raw_topk = torch.topk(scores.detach(), k=self.top_k, dim=-1)
+                matches = (topk_idx.unsqueeze(-1) == raw_topk.unsqueeze(-2)).any(dim=-1)
+                self._bias_flip_num.add_((~matches).float().sum())
+                self._bias_flip_den.add_(float(topk_idx.numel()))
 
         x_sorted = x_flat[tok_idx]
         w_sorted = topk_weights.reshape(-1)[order].unsqueeze(-1)
 
-        in_bf16 = (x.dtype == torch.bfloat16) or (
-            torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        autocast_bf16 = (
+            torch.is_autocast_enabled("cuda")
+            and hasattr(torch, "get_autocast_dtype")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
         )
+        in_bf16 = (x.dtype == torch.bfloat16) or autocast_bf16
         use_grouped = (
             hasattr(torch, "_grouped_mm")
             and x.is_cuda
@@ -263,6 +285,7 @@ class SentinelMoE(nn.Module):
 
         if use_grouped:
             offs = counts.cumsum(0, dtype=torch.int32)
+            # Cast per call so each loop pass reduces gradients into fp32 master weights in fp32 (not bf16)
             h = self._act(
                 torch._grouped_mm(x_sorted.to(torch.bfloat16), self.experts_w_up.to(torch.bfloat16), offs=offs)
             ).to(torch.bfloat16)
@@ -296,6 +319,7 @@ class SentinelBlock(nn.Module):
         self.attn = SentinelAttention(config, is_first_layer=is_first_layer)
         self.norm2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp: nn.Module = SentinelMoE(config) if use_moe else SentinelMLP(config)
+        self.use_moe = bool(use_moe)
 
     def forward(
         self,
@@ -304,10 +328,16 @@ class SentinelBlock(nn.Module):
         sin: torch.Tensor,
         v0: Optional[torch.Tensor],
         loop_idx: int = 0,
+        record_load: bool = True,
+        pass_idx: Optional[int] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         attn_out, v0_out = self.attn(self.norm1(x), cos, sin, v0, loop_idx=loop_idx)
         x = x + attn_out
-        x = x + self.mlp(self.norm2(x))
+        if self.use_moe:
+            stat_idx = loop_idx if pass_idx is None else pass_idx
+            x = x + self.mlp(self.norm2(x), loop_idx=stat_idx, record_load=record_load)
+        else:
+            x = x + self.mlp(self.norm2(x))
         return x, v0_out
 
 
@@ -316,12 +346,13 @@ class SentinelForCausalLM(PreTrainedModel):
 
     config_class = SentinelConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = False
+    supports_gradient_checkpointing = True
     _tied_weights_keys = {"lm_head.weight": "embed_tokens.weight"}
 
     def __init__(self, config: SentinelConfig):
         super().__init__(config)
         self.config = config
+        self.gradient_checkpointing = False
         self._tied_weights_keys = {"lm_head.weight": "embed_tokens.weight"} if config.tie_word_embeddings else {}
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.rope = LazyRoPE(config.hidden_size // config.num_attention_heads, theta=config.rope_theta)
@@ -410,20 +441,81 @@ class SentinelForCausalLM(PreTrainedModel):
         for m in self.modules():
             if isinstance(m, SentinelMoE):
                 m.expert_load.zero_()
+                m.per_loop_load.zero_()
+                m._bias_flip_num.zero_()
+                m._bias_flip_den.zero_()
 
     @torch.no_grad()
-    def update_moe_biases(self) -> tuple[float, float]:
-        """Aux-loss-free expert load-balancing bias update; returns (max/mean, min/mean)."""
+    def get_moe_diagnostics(self) -> dict[str, Any]:
+        """Return per-loop-pass load ratios and bias-dominance flip fraction before resetting loads."""
+        per_k_min: dict[int, list[float]] = {}
+        per_k_max: dict[int, list[float]] = {}
+        flip_num, flip_den = 0.0, 0.0
+        for m in self.modules():
+            if isinstance(m, SentinelMoE):
+                flip_num += float(m._bias_flip_num.item())
+                flip_den += float(m._bias_flip_den.item())
+                for k in range(m.per_loop_load.size(0)):
+                    row = m.per_loop_load[k]
+                    tot = float(row.sum().item())
+                    if tot > 0.0:
+                        mean_l = row.mean()
+                        per_k_min.setdefault(k, []).append(float((row.min() / (mean_l + 1e-6)).item()))
+                        per_k_max.setdefault(k, []).append(float((row.max() / (mean_l + 1e-6)).item()))
+        return {
+            "per_loop_min_mean": {k: round(sum(v) / len(v), 4) for k, v in sorted(per_k_min.items())},
+            "per_loop_max_mean": {k: round(sum(v) / len(v), 4) for k, v in sorted(per_k_max.items())},
+            "bias_flip_frac": round(flip_num / max(flip_den, 1.0), 4),
+        }
+
+    @torch.no_grad()
+    def update_moe_biases(
+        self,
+        bias_lr_override: Optional[float] = None,
+        proportional: bool = False,
+        bias_clamp: Optional[float] = None,
+        zero_center: bool = False,
+    ) -> tuple[float, float]:
+        """Aux-loss-free expert load-balancing bias update; returns (max/mean, min/mean).
+
+        Defaults preserve historical sign-update behavior (`proportional=False, zero_center=False, bias_clamp=None`).
+        For long runs, opt in to `proportional=True, bias_clamp=1.0, zero_center=True` (clamps then re-centers
+        so the clamped mean stays zero without exceeding `[-bias_clamp, bias_clamp]` spread).
+        """
         max_ratios, min_ratios = [], []
         for m in self.modules():
             if isinstance(m, SentinelMoE):
                 tot = float(m.expert_load.sum().item())
                 if tot > 0.0:
                     mean_l = m.expert_load.mean()
-                    m.expert_bias.add_(m.bias_lr * torch.sign(mean_l - m.expert_load))
+                    blr = float(bias_lr_override) if bias_lr_override is not None else float(m.bias_lr)
+                    if proportional:
+                        delta = torch.clamp((mean_l - m.expert_load) / (mean_l + 1e-6), -1.0, 1.0)
+                    else:
+                        delta = torch.sign(mean_l - m.expert_load)
+                    m.expert_bias.add_(blr * delta)
+                    if zero_center and bias_clamp is not None:
+                        lim = float(bias_clamp)
+                        # Exact branchless Euclidean projection onto {mean(b)=0} ∩ [-lim, lim]^E (zero host syncs)
+                        b = m.expert_bias.data
+                        lo = -lim - b.max()
+                        hi = lim - b.min()
+                        for _ in range(28):
+                            mid = 0.5 * (lo + hi)
+                            cond = (b + mid).clamp(-lim, lim).mean() < 0.0
+                            lo = torch.where(cond, mid, lo)
+                            hi = torch.where(cond, hi, mid)
+                        b.add_(0.5 * (lo + hi)).clamp_(-lim, lim)
+                    elif zero_center:
+                        m.expert_bias.sub_(m.expert_bias.mean())
+                    elif bias_clamp is not None:
+                        m.expert_bias.clamp_(-float(bias_clamp), float(bias_clamp))
                     max_ratios.append(float((m.expert_load.max() / (mean_l + 1e-6)).item()))
                     min_ratios.append(float((m.expert_load.min() / (mean_l + 1e-6)).item()))
                     m.expert_load.zero_()
+                    m.per_loop_load.zero_()
+                    m._bias_flip_num.zero_()
+                    m._bias_flip_den.zero_()
         if not max_ratios:
             return 1.0, 1.0
         return float(sum(max_ratios) / len(max_ratios)), float(sum(min_ratios) / len(min_ratios))
@@ -461,14 +553,51 @@ class SentinelForCausalLM(PreTrainedModel):
             h, v0 = blk(h, cos, sin, v0, loop_idx=0)
         return self.final_norm(h)
 
-    def _run_coda_logits(
+    def _chunked_ce_loss(
+        self,
+        hidden: torch.Tensor,
+        labels: torch.LongTensor,
+        chunk_tokens: int = 2048,
+    ) -> torch.Tensor:
+        """Exact memory-efficient cross-entropy without materializing full [B*T, V] fp32 logits."""
+        if self.config.tie_word_embeddings and self.lm_head.weight.data_ptr() != self.embed_tokens.weight.data_ptr():
+            self.lm_head.weight = self.embed_tokens.weight
+        h_shift = hidden[:, :-1, :].contiguous().view(-1, hidden.size(-1))
+        y_shift = labels[:, 1:].contiguous().view(-1)
+        w = self.lm_head.weight
+        n_tok = h_shift.size(0)
+        valid_total = (y_shift != -100).sum().clamp(min=1)
+
+        def _chunk_nll(h_c: torch.Tensor, y_c: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            logits_c = F.linear(h_c, weight)
+            return F.cross_entropy(logits_c.float(), y_c, ignore_index=-100, reduction="sum")
+
+        total_nll = hidden.new_zeros((), dtype=torch.float32)
+        for start in range(0, n_tok, chunk_tokens):
+            end = min(start + chunk_tokens, n_tok)
+            h_c = h_shift[start:end]
+            y_c = y_shift[start:end]
+            if self.training and h_c.requires_grad:
+                nll_c = torch.utils.checkpoint.checkpoint(_chunk_nll, h_c, y_c, w, use_reentrant=False)
+            else:
+                nll_c = _chunk_nll(h_c, y_c, w)
+            total_nll = total_nll + nll_c
+        return total_nll / valid_total.float()
+
+    def _run_coda_hidden(
         self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, v0: Optional[torch.Tensor]
     ) -> torch.Tensor:
         for blk in self.coda:
             h, v0 = blk(h, cos, sin, v0, loop_idx=0)
+        return self.final_norm(h)
+
+    def _run_coda_logits(
+        self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, v0: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        hidden = self._run_coda_hidden(h, cos, sin, v0)
         if self.config.tie_word_embeddings and self.lm_head.weight.data_ptr() != self.embed_tokens.weight.data_ptr():
             self.lm_head.weight = self.embed_tokens.weight
-        return self.lm_head(self.final_norm(h))
+        return self.lm_head(hidden)
 
     def forward(
         self,
@@ -479,27 +608,61 @@ class SentinelForCausalLM(PreTrainedModel):
         num_loops: Optional[int] = None,
         num_loops_override: Optional[int] = None,
         aux_loop_idx: int = -1,
+        chunked_loss: bool = False,
+        loss_chunk_tokens: int = 2048,
         **kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
+        """Forward pass. When `chunked_loss=True` and `labels` is provided, computes exact token-normalized
+        cross-entropy in `loss_chunk_tokens`-sized chunks and returns `logits=None` to save VRAM.
+        """
         _, T = input_ids.shape
         x = self.embed_tokens(input_ids)
         cos, sin = self.rope.get(T, x.device, x.dtype)
 
-        aux_logits: Optional[torch.Tensor] = None
+        aux_hidden: Optional[torch.Tensor] = None
         v0: Optional[torch.Tensor] = None
         req_loops = num_loops if num_loops is not None else num_loops_override
+        use_ckpt = bool(self.gradient_checkpointing and self.training)
+        seen_ckpt_passes: set[tuple[int, int]] = set()
+
+        def _ckpt_block_call(
+            blk: SentinelBlock,
+            blk_id: int,
+            raw_pass_idx: int,
+            clamped_loop_idx: int,
+            h_in: torch.Tensor,
+            v0_in: Optional[torch.Tensor],
+        ):
+            def _fn(h_arg: torch.Tensor, v0_arg: Optional[torch.Tensor]):
+                # Key on raw_pass_idx (NOT clamped_loop_idx) so K > loop_clamp_idx + 1 records every real pass once
+                key = (blk_id, raw_pass_idx)
+                first_call = key not in seen_ckpt_passes
+                if first_call:
+                    seen_ckpt_passes.add(key)
+                return blk(
+                    h_arg,
+                    cos,
+                    sin,
+                    v0_arg,
+                    loop_idx=clamped_loop_idx,
+                    record_load=first_call,
+                    pass_idx=raw_pass_idx,
+                )
+
+            return torch.utils.checkpoint.checkpoint(_fn, h_in, v0_in, use_reentrant=False)
 
         if not self.is_looped:
-            for blk in self.layers:
-                x, v0 = blk(x, cos, sin, v0, loop_idx=0)
-            if self.config.tie_word_embeddings and self.lm_head.weight.data_ptr() != self.embed_tokens.weight.data_ptr():
-                self.lm_head.weight = self.embed_tokens.weight
-            logits = self.lm_head(self.final_norm(x))
+            for bi, blk in enumerate(self.layers):
+                if use_ckpt:
+                    x, v0 = _ckpt_block_call(blk, bi, 0, 0, x, v0)
+                else:
+                    x, v0 = blk(x, cos, sin, v0, loop_idx=0, pass_idx=0)
+            final_hidden = self.final_norm(x)
         else:
             K = int(req_loops) if req_loops is not None else int(self.config.num_loops)
             K = max(1, min(K, self.config.max_loops))
             for blk in self.prelude:
-                x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+                x, v0 = blk(x, cos, sin, v0, loop_idx=0, pass_idx=0)
             x0 = x
 
             eff_aux = (
@@ -518,12 +681,29 @@ class SentinelForCausalLM(PreTrainedModel):
                 else:
                     alpha = torch.sigmoid(self.inject_logits[k_idx]).to(h.dtype)
                     h = self.inject_norm(h + alpha * x0) + step_vec
-                for blk in self.core:
-                    h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx)
+                for bi, blk in enumerate(self.core):
+                    if use_ckpt:
+                        h, v0 = _ckpt_block_call(blk, bi, k, k_idx, h, v0)
+                    else:
+                        h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx, pass_idx=k)
                 if k == eff_aux:
-                    aux_logits = self._run_coda_logits(h, cos, sin, v0)
+                    aux_hidden = self._run_coda_hidden(h, cos, sin, v0)
 
-            logits = self._run_coda_logits(h, cos, sin, v0)
+            final_hidden = self._run_coda_hidden(h, cos, sin, v0)
+
+        if chunked_loss and labels is not None:
+            loss_main = self._chunked_ce_loss(final_hidden, labels, chunk_tokens=loss_chunk_tokens)
+            if aux_hidden is not None:
+                loss_aux = self._chunked_ce_loss(aux_hidden, labels, chunk_tokens=loss_chunk_tokens)
+                w = float(self.config.aux_loop_weight)
+                loss = (1.0 - w) * loss_main + w * loss_aux
+            else:
+                loss = loss_main
+            return CausalLMOutputWithPast(loss=loss, logits=None)
+
+        if self.config.tie_word_embeddings and self.lm_head.weight.data_ptr() != self.embed_tokens.weight.data_ptr():
+            self.lm_head.weight = self.embed_tokens.weight
+        logits = self.lm_head(final_hidden)
 
         loss = None
         if labels is not None:
@@ -534,7 +714,8 @@ class SentinelForCausalLM(PreTrainedModel):
                 shift_labels.view(-1),
                 ignore_index=-100,
             )
-            if aux_logits is not None:
+            if aux_hidden is not None:
+                aux_logits = self.lm_head(aux_hidden)
                 shift_aux = aux_logits[:, :-1, :].contiguous()
                 loss_aux = F.cross_entropy(
                     shift_aux.view(-1, self.config.vocab_size),

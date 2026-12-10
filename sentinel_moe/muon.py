@@ -80,13 +80,27 @@ class MuonNS5(Optimizer):
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(g)
                 buf = state["momentum_buffer"]
-                buf.mul_(beta).add_(g)
-                u = g.add(buf, alpha=beta) if nesterov else buf
-                orth = zeropower_via_newtonschulz5(u, steps=ns_steps, use_bf16=use_bf16)
                 scale = 0.2 * math.sqrt(max(p.size(-2), p.size(-1)))
-                if wd > 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.add_(orth.to(p.dtype), alpha=-lr * scale)
+
+                if p.ndim == 3:
+                    # Branchless, zero-host-sync mask: inactive experts (grad == 0) keep weights & momentum untouched.
+                    # Uses (g != 0) rather than (g.abs() > 0) so NaN gradients remain active (NaN != 0 is True) and surface!
+                    # Note: momentum of inactive experts is intentionally frozen until tokens route to them again.
+                    active_mask = (g != 0).any(dim=(-2, -1), keepdim=True)
+                    new_buf = buf.mul(beta).add_(g)
+                    buf.copy_(torch.where(active_mask, new_buf, buf))
+                    u = g.add(buf, alpha=beta) if nesterov else buf
+                    orth = zeropower_via_newtonschulz5(u, steps=ns_steps, use_bf16=use_bf16)
+                    p_updated = p.mul(1.0 - lr * wd) if wd > 0.0 else p.clone()
+                    p_updated.add_(orth.to(p.dtype), alpha=-lr * scale)
+                    p.copy_(torch.where(active_mask, p_updated, p))
+                else:
+                    buf.mul_(beta).add_(g)
+                    u = g.add(buf, alpha=beta) if nesterov else buf
+                    orth = zeropower_via_newtonschulz5(u, steps=ns_steps, use_bf16=use_bf16)
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(orth.to(p.dtype), alpha=-lr * scale)
         return loss
 
 
@@ -95,10 +109,19 @@ def build_muon_adamw_optimizers(
     lr_muon: float = 3e-3,
     lr_adam: float = 1.5e-3,
     weight_decay: float = 0.1,
+    router_lr_scale: float | None = None,
 ) -> tuple[MuonNS5, torch.optim.AdamW]:
-    """Partition model parameters into 2D/3D hidden matrices (Muon NS-5) vs rest (AdamW)."""
+    """Partition model parameters into 2D/3D hidden matrices (Muon NS-5) vs rest (AdamW).
+
+    When `router_lr_scale` is `None` (default), router weights stay in the standard `decay` AdamW group
+    for full checkpoint backward-compatibility. Pass a float (e.g. `0.3`) to place routers in a dedicated
+    `"router"` group with `lr_scale` metadata and initial `weight_decay=0.0`. External LR schedulers
+    should multiply by `group.get("lr_scale", 1.0)` and restore `weight_decay` on the `"router"` group
+    after warmup if desired.
+    """
     muon_params = []
     adam_decay = []
+    adam_router = []
     adam_nodecay = []
     seen: set[int] = set()
     for name, p in model.named_parameters():
@@ -116,6 +139,8 @@ def build_muon_adamw_optimizers(
             muon_params.append(p)
         elif p.ndim >= 2 and not is_emb_or_head:
             adam_decay.append(p)
+        elif "router" in name and router_lr_scale is not None:
+            adam_router.append(p)
         elif ("embed" in name) or ("lm_head" in name) or ("router" in name):
             adam_decay.append(p)
         else:
@@ -123,11 +148,22 @@ def build_muon_adamw_optimizers(
 
     opt_muon = MuonNS5(muon_params, lr=lr_muon, momentum=0.95, nesterov=True, weight_decay=weight_decay, ns_steps=5)
     use_fused = torch.cuda.is_available()
+    adam_groups = [
+        {"params": adam_decay, "weight_decay": weight_decay, "lr": lr_adam, "lr_scale": 1.0, "group_name": "decay"},
+        {"params": adam_nodecay, "weight_decay": 0.0, "lr": lr_adam, "lr_scale": 1.0, "group_name": "nodecay"},
+    ]
+    if adam_router and router_lr_scale is not None:
+        adam_groups.append(
+            {
+                "params": adam_router,
+                "weight_decay": 0.0,
+                "lr": lr_adam * float(router_lr_scale),
+                "lr_scale": float(router_lr_scale),
+                "group_name": "router",
+            }
+        )
     opt_adam = torch.optim.AdamW(
-        [
-            {"params": adam_decay, "weight_decay": weight_decay},
-            {"params": adam_nodecay, "weight_decay": 0.0},
-        ],
+        adam_groups,
         lr=lr_adam,
         betas=(0.9, 0.95),
         fused=use_fused,
