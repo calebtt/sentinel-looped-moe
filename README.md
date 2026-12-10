@@ -4,7 +4,7 @@
 
 - **Architecture:** Dense Prelude (`2L`) → Looped Aux-Loss-Free MoE Core (`32` routed + `1` shared `ReLU²` experts, `top-3`, looped `K=3` times with learned `x0` input injection) → Dense Coda (`2L`), trained with batched 3D **Muon NS-5** + **AdamW**.
 - **Self-contained Hugging Face models:** Both base language models and 5-axis `C1` data curators load directly via `transformers` (`safetensors`, Apache-2.0).
-- **Honest engineering log:** Includes both wins and **killed hypotheses** (factorized embeddings, `64×128` MoE, auxiliary early-exit loss, small-scale variable-`K` extrapolation) in [`docs/RESEARCH_LOG.md`](docs/RESEARCH_LOG.md).
+- **Honest engineering log:** Includes a grep-able hypothesis ledger with exact numbers, verdicts, and *"revisit when"* conditions in [`docs/HYPOTHESES.md`](docs/HYPOTHESES.md) alongside full tables in [`docs/RESEARCH_LOG.md`](docs/RESEARCH_LOG.md).
 
 ---
 
@@ -50,6 +50,16 @@ Key empirical takeaways from our ablations (full tables in [`docs/RESEARCH_LOG.m
 1. **Drop auxiliary early-exit loss (`aux_loop_weight=0.0`):** Removing the intermediate coda+vocab loss pass accelerates training by **`+53%`** with slightly better BPB (`-0.00143`), and brings pure `K=3` to an exact iso-FLOP tie with `K=1` (`-0.00005` Macro BPB, `-0.0254` on math) while giving substantial per-parameter capacity savings.
 2. **Pretraining drives the looping gain in curation:** On the 5-axis `C1` curation benchmark, looping `K=1 → K=3` lifts Val Spearman `ρ` by **`+0.0234`** on pretrained `34M` weights vs **`+0.0007`** on random-init weights.
 3. **All-Sentinel 2-stage cascade:** Running `Sentinel-Curator-34M` at `K=1` (`460 docs/s`) to keep the top `35–50%` of raw documents, then rescoring survivors with `Sentinel-Curator-222M` at `K=3`, retains **`96–100%`** of top-25% high-IQ documents while cutting compute by more than half.
+
+### Negative Results (What We Tried and Killed)
+
+Full ledger with numbers, reasons, and *"revisit when"* conditions: [`docs/HYPOTHESES.md`](docs/HYPOTHESES.md).
+
+- **Auxiliary early-exit loop loss (`aux_loop_weight=0.15`):** Taxed `K=3` by ~50% training FLOPs so `K=1` beat `K=3` across all 4 domains (`-0.0395` BPB). Dropping `aux_loop_weight → 0.0` gave **`+53%` training speed** at `-0.0014` BPB and brought pure `K=3` to an exact iso-FLOP tie with `K=1`.
+- **Factorized rank-128 tied embeddings (`V×128`, `128↔256`):** Doubling core MLP width at exact `0`-param delta hurt Macro BPB (`+0.0030`, choking `wikipedia` by `+0.0159`) and slowed training by `-18%`.
+- **Finer `64×128` top-6 MoE at `d=256`:** Regressed Macro BPB by `+0.009` vs `32×256` top-3.
+- **Variable-depth `K ~ U{2,3,4}` at `34M` scale:** Stabilized `K=6` drift `6.5×`, but still peaked at `K=3` and did not unlock test-time scaling gains at small scale.
+- **Dropping `x0` loop injection, hashed bigram embeddings, small-scale MTP, and synthetic math-code splicing:** All regressed or failed to beat controls on unbiased holdout BPB.
 
 ---
 
@@ -129,6 +139,7 @@ sentinel-looped-moe/
 ├── scripts/
 │   └── score_corpus.py             # 1-stage / 2-stage cascade corpus curation CLI
 ├── docs/
+│   ├── HYPOTHESES.md               # Grep-able hypothesis ledger (verdict, numbers, why, revisit-when)
 │   └── RESEARCH_LOG.md             # Full ablation tables, negative results, curator & OOD audits
 ├── tests/
 │   └── test_smoke.py               # Architecture, MoE, Muon, and curator smoke tests
