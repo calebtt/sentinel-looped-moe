@@ -204,3 +204,46 @@ def test_muon_skips_empty_experts_and_bias_clamps_centered():
     assert abs(float(moe.expert_bias.mean())) < 1e-4
     assert float(moe.expert_bias.abs().max()) > 0.5
 
+
+def test_m1_wsd_schedule_and_dense_screen_helpers(tmp_path):
+    import numpy as np
+    from scripts.train_m1_screen import (
+        build_sequence_order,
+        eval_holdout_bpb,
+        get_decay_start_step,
+        load_batch_from_memmap,
+        wsd_lr_scale,
+    )
+
+    total = 1000
+    assert wsd_lr_scale(0, total, warmup_frac=0.03, decay_frac=0.15) == 1.0 / 30.0
+    assert wsd_lr_scale(29, total, warmup_frac=0.03, decay_frac=0.15) == 1.0
+    decay_start = get_decay_start_step(total, warmup_frac=0.03, decay_frac=0.15)
+    assert decay_start == 850
+    assert wsd_lr_scale(decay_start - 1, total, warmup_frac=0.03, decay_frac=0.15) == 1.0
+    assert wsd_lr_scale(decay_start, total, warmup_frac=0.03, decay_frac=0.15) == 1.0
+    assert 0.0 < wsd_lr_scale(total - 1, total, warmup_frac=0.03, decay_frac=0.15) < 0.02
+
+    # Deterministic permutation + exact dense fp32 holdout BPB evaluation on CPU
+    bin_path = tmp_path / "toy.bin"
+    arr = np.arange(512, dtype=np.uint16) % 200
+    arr.tofile(bin_path)
+    mm = np.memmap(bin_path, dtype=np.uint16, mode="r")
+    order_a = build_sequence_order(16, seed=42)
+    order_b = build_sequence_order(16, seed=42)
+    order_c = build_sequence_order(16, seed=99)
+    assert np.array_equal(order_a, order_b)
+    assert not np.array_equal(order_a, order_c)
+
+    batch = load_batch_from_memmap(mm, order_a, start_seq=0, batch_seqs=2, seq_len=32)
+    assert batch.shape == (2, 32) and batch.dtype == torch.int64
+
+    cfg = _tiny_cfg(num_loops=1, num_experts=0, num_prelude_layers=0, num_coda_layers=0, num_hidden_layers=2)
+    dense = SentinelForCausalLM(cfg)
+    assert not dense.is_looped
+    opt_m, _ = build_muon_adamw_optimizers(dense, muon_use_bf16=False)
+    assert all(g["use_bf16"] is False for g in opt_m.param_groups)
+    val_loss, val_bpb = eval_holdout_bpb(dense, mm, val_seqs=4, seq_len=32, val_total_bytes=400, device=torch.device("cpu"))
+    assert val_loss > 0.0 and val_bpb > 0.0
+
+

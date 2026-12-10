@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Standardized M1 evaluation harness for comparing trained data-curation checkpoints.
+
+Runs:
+  1. Exact fp32 holdout cross-entropy & bits-per-byte (BPB) on `fineweb_holdout.bin` (and optional extra bins).
+  2. Standard `lm-eval` FineWeb early-signal zero-shot suite in exact fp32 (`trust_remote_code=True`):
+     `arc_easy`, `arc_challenge`, `hellaswag`, `piqa`, `winogrande`, `openbookqa`, `sciq`, `boolq`,
+     `lambada_openai`, `mmlu`.
+  3. Writes per-arm JSON and an aggregated Markdown comparison table when given multiple `--ckpt` entries.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+import numpy as np
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.train_m1_screen import compute_holdout_bytes, eval_holdout_bpb  # noqa: E402
+
+DEFAULT_TASKS = (
+    "arc_easy,arc_challenge,hellaswag,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,mmlu"
+)
+
+
+def extract_metric(task_res: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for k in keys:
+        if k in task_res and task_res[k] is not None:
+            return round(100.0 * float(task_res[k]), 2)
+    return None
+
+
+def eval_single_ckpt(
+    name: str,
+    ckpt_dir: Path,
+    out_dir: Path,
+    gpu_idx: int,
+    holdout_bin: Path | None,
+    holdout_seqs: int,
+    seq_len: int,
+    tasks: str,
+    batch_size: int,
+) -> dict[str, Any]:
+    arm_out = out_dir / name
+    arm_out.mkdir(parents=True, exist_ok=True)
+    res_json = arm_out / "m1_eval_summary.json"
+    if res_json.exists():
+        print(f"[skip] already evaluated {name} ({res_json})", flush=True)
+        return json.loads(res_json.read_text())
+
+    row: dict[str, Any] = {"arm": name, "ckpt": str(ckpt_dir)}
+
+    # 1. Exact fp32 holdout BPB
+    if holdout_bin is not None and holdout_bin.exists():
+        device = torch.device(f"cuda:{gpu_idx}" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            torch.cuda.set_device(device)
+        tok = AutoTokenizer.from_pretrained(ckpt_dir, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            ckpt_dir, dtype=torch.float32, trust_remote_code=True
+        ).to(device)
+        mm = np.memmap(holdout_bin, dtype=np.uint16, mode="r")
+        eff_seqs = min(holdout_seqs, len(mm) // seq_len)
+        total_bytes = compute_holdout_bytes(mm, tok, eff_seqs, seq_len)
+        val_loss, val_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
+        row["holdout_loss"] = round(val_loss, 5)
+        row["holdout_bpb"] = round(val_bpb, 5)
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # 2. Exact fp32 lm-eval suite
+    lm_out = arm_out / "lmeval"
+    jsons = sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
+    if not jsons:
+        lmeval_bin = str(Path(sys.executable).parent / "lm_eval")
+        env = os.environ.copy()
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_idx)
+        cmd = [
+            lmeval_bin,
+            "--model",
+            "hf",
+            "--model_args",
+            f"pretrained={ckpt_dir},dtype=float32,trust_remote_code=True",
+            "--tasks",
+            tasks,
+            "--batch_size",
+            str(batch_size),
+            "--seed",
+            "1234",
+            "--device",
+            "cuda:0" if torch.cuda.is_available() else "cpu",
+            "--output_path",
+            str(lm_out),
+        ]
+        print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx}...", flush=True)
+        subprocess.run(cmd, env=env, check=True)
+        jsons = sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
+
+    lm_res = json.loads(Path(jsons[-1]).read_text())["results"]
+    metrics = {
+        "arc_e": extract_metric(lm_res.get("arc_easy", {}), ("acc_norm,none", "acc,none")),
+        "arc_c": extract_metric(lm_res.get("arc_challenge", {}), ("acc_norm,none", "acc,none")),
+        "hellaswag": extract_metric(lm_res.get("hellaswag", {}), ("acc_norm,none", "acc,none")),
+        "piqa": extract_metric(lm_res.get("piqa", {}), ("acc_norm,none", "acc,none")),
+        "winogrande": extract_metric(lm_res.get("winogrande", {}), ("acc,none",)),
+        "openbookqa": extract_metric(lm_res.get("openbookqa", {}), ("acc_norm,none", "acc,none")),
+        "sciq": extract_metric(lm_res.get("sciq", {}), ("acc_norm,none", "acc,none")),
+        "boolq": extract_metric(lm_res.get("boolq", {}), ("acc,none",)),
+        "lambada": extract_metric(lm_res.get("lambada_openai", {}), ("acc,none",)),
+        "mmlu": extract_metric(lm_res.get("mmlu", {}), ("acc,none",)),
+    }
+    valid_vals = [v for k, v in metrics.items() if v is not None and k != "lambada"]
+    metrics["avg_core9"] = round(sum(valid_vals) / max(len(valid_vals), 1), 2) if valid_vals else None
+    row["metrics"] = metrics
+    res_json.write_text(json.dumps(row, indent=2))
+    return row
+
+
+def format_markdown(rows: list[dict[str, Any]]) -> str:
+    cols = ["arc_e", "arc_c", "hellaswag", "piqa", "winogrande", "openbookqa", "sciq", "boolq", "mmlu", "avg_core9"]
+    header = "| Arm | Holdout BPB | " + " | ".join(cols) + " |"
+    sep = "|---|---:|" + "|".join(["---:"] * len(cols)) + "|"
+    lines = [header, sep]
+    for r in rows:
+        bpb = f"{r['holdout_bpb']:.5f}" if "holdout_bpb" in r else "-"
+        m = r.get("metrics", {})
+        vals = [f"{m[c]:.2f}" if m.get(c) is not None else "-" for c in cols]
+        lines.append(f"| {r['arm']} | {bpb} | " + " | ".join(vals) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Evaluate trained M1 checkpoints on holdout BPB + lm-eval suite.")
+    ap.add_argument("--ckpts", nargs="+", required=True, help="Pairs of name=path_to_hf_dir")
+    ap.add_argument("--out-dir", required=True, type=Path)
+    ap.add_argument("--holdout-bin", type=Path, default=None)
+    ap.add_argument("--holdout-seqs", type=int, default=1024)
+    ap.add_argument("--seq-len", type=int, default=1024)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--tasks", default=DEFAULT_TASKS)
+    ap.add_argument("--batch-size", type=int, default=16)
+    args = ap.parse_args()
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for item in args.ckpts:
+        if "=" not in item:
+            raise ValueError(f"Expected name=path, got {item}")
+        name, path_s = item.split("=", 1)
+        rows.append(
+            eval_single_ckpt(
+                name=name,
+                ckpt_dir=Path(path_s),
+                out_dir=args.out_dir,
+                gpu_idx=args.gpu,
+                holdout_bin=args.holdout_bin,
+                holdout_seqs=args.holdout_seqs,
+                seq_len=args.seq_len,
+                tasks=args.tasks,
+                batch_size=args.batch_size,
+            )
+        )
+    md = format_markdown(rows)
+    (args.out_dir / "M1_RESULTS.md").write_text(md)
+    (args.out_dir / "m1_results.json").write_text(json.dumps(rows, indent=2))
+    print("\n" + md, flush=True)
+
+
+if __name__ == "__main__":
+    main()
