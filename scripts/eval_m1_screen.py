@@ -3,11 +3,11 @@
 
 Runs:
   1. Exact IEEE fp32 (TF32 disabled) holdout cross-entropy & bits-per-byte (BPB) on `fineweb_holdout.bin`.
-  2. Standard `lm-eval` FineWeb early-signal zero-shot suite in fp32 (`trust_remote_code=True`):
-     `arc_easy`, `arc_challenge`, `hellaswag`, `piqa`, `winogrande`, `openbookqa`, `sciq`, `boolq`,
-     `lambada_openai`, `mmlu`.
-  3. Writes per-arm JSON (keyed on exact eval config so stale caches are never reused) and an
-     aggregated Markdown comparison table.
+  2. Standard `lm-eval` FineWeb early-signal zero-shot suite in IEEE fp32 (`NVIDIA_TF32_OVERRIDE=0`,
+     `trust_remote_code=True`): `arc_easy`, `arc_challenge`, `hellaswag`, `piqa`, `winogrande`,
+     `openbookqa`, `sciq`, `boolq`, `lambada_openai`, `mmlu`.
+  3. Writes per-arm JSON and content-hashed `lm-eval` output dirs keyed on exact checkpoint and
+     holdout content digests so stale caches are never reused even when checkpoints are overwritten.
 """
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+# Force PCI_BUS_ID unconditionally before importing torch so parent and child processes agree on GPU order
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
 import numpy as np
 import torch
@@ -31,7 +32,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.train_m1_screen import compute_holdout_bytes, eval_holdout_bpb, resolve_physical_gpu_id  # noqa: E402
+from scripts.train_m1_screen import (  # noqa: E402
+    compute_holdout_bytes,
+    eval_holdout_bpb,
+    file_sha256,
+    resolve_physical_gpu_id,
+)
 
 DEFAULT_TASKS = (
     "arc_easy,arc_challenge,hellaswag,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,mmlu"
@@ -64,20 +70,74 @@ def compute_core9_avg(metrics: dict[str, float | None]) -> tuple[float | None, i
     return round(sum(vals) / float(len(CORE9_KEYS)), 2), len(vals)
 
 
+def checkpoint_content_digest(ckpt_dir: Path) -> str:
+    """Compute a deterministic SHA-256 digest over checkpoint weight/config/code files."""
+    if not ckpt_dir.exists():
+        raise FileNotFoundError(f"Checkpoint directory not found: {ckpt_dir}")
+    h = hashlib.sha256()
+    files = sorted(
+        p
+        for p in ckpt_dir.iterdir()
+        if p.is_file()
+        and (
+            p.suffix in (".safetensors", ".bin", ".json", ".py")
+            and not p.name.startswith(".")
+        )
+    )
+    if not files:
+        raise FileNotFoundError(f"No checkpoint files found in {ckpt_dir}")
+    for p in files:
+        h.update(p.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(file_sha256(p).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()[:24]
+
+
 def _eval_config_sig(
     ckpt_dir: Path,
     holdout_bin: Path | None,
     holdout_seqs: int,
     seq_len: int,
     tasks: str,
+    batch_size: int,
 ) -> dict[str, Any]:
+    if holdout_bin is not None and not holdout_bin.exists():
+        raise FileNotFoundError(f"Holdout bin not found: {holdout_bin}")
     return {
         "ckpt": str(ckpt_dir.resolve()),
+        "ckpt_digest": checkpoint_content_digest(ckpt_dir),
         "holdout_bin": str(holdout_bin.resolve()) if holdout_bin is not None else None,
+        "holdout_digest": file_sha256(holdout_bin)[:24] if holdout_bin is not None else None,
         "holdout_seqs": int(holdout_seqs),
         "seq_len": int(seq_len),
         "tasks": ",".join(sorted(t.strip() for t in tasks.split(",") if t.strip())),
+        "batch_size": int(batch_size),
+        "allow_tf32": False,
     }
+
+
+def lmeval_cache_key(eval_sig: dict[str, Any]) -> str:
+    """Hash checkpoint content digest + task list + batch size + TF32 setting for lm-eval dir naming."""
+    payload = json.dumps(
+        {
+            "ckpt_digest": eval_sig["ckpt_digest"],
+            "tasks": eval_sig["tasks"],
+            "batch_size": eval_sig["batch_size"],
+            "allow_tf32": eval_sig["allow_tf32"],
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def build_lmeval_env(gpu_idx: int, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess environment enforcing PCI_BUS_ID GPU mapping and IEEE fp32 (TF32 disabled)."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    env["CUDA_VISIBLE_DEVICES"] = resolve_physical_gpu_id(gpu_idx, env.get("CUDA_VISIBLE_DEVICES"))
+    env["NVIDIA_TF32_OVERRIDE"] = "0"
+    return env
 
 
 def eval_single_ckpt(
@@ -97,19 +157,19 @@ def eval_single_ckpt(
 
     arm_out = out_dir / name
     arm_out.mkdir(parents=True, exist_ok=True)
-    eval_sig = _eval_config_sig(ckpt_dir, holdout_bin, holdout_seqs, seq_len, tasks)
+    eval_sig = _eval_config_sig(ckpt_dir, holdout_bin, holdout_seqs, seq_len, tasks, batch_size)
     res_json = arm_out / "m1_eval_summary.json"
     if not force and res_json.exists():
         cached = json.loads(res_json.read_text())
         if cached.get("eval_config") == eval_sig:
             print(f"[skip] already evaluated {name} with matching config ({res_json})", flush=True)
             return cached
-        print(f"[re-eval] config changed for {name}; recomputing...", flush=True)
+        print(f"[re-eval] checkpoint or eval config changed for {name}; recomputing...", flush=True)
 
     row: dict[str, Any] = {"arm": name, "ckpt": str(ckpt_dir), "eval_config": eval_sig}
 
     # 1. Exact IEEE fp32 holdout BPB
-    if holdout_bin is not None and holdout_bin.exists():
+    if holdout_bin is not None:
         use_cuda = torch.cuda.is_available() and gpu_idx >= 0
         device = torch.device(f"cuda:{gpu_idx}" if use_cuda else "cpu")
         if use_cuda:
@@ -121,6 +181,8 @@ def eval_single_ckpt(
         )
         mm = np.memmap(holdout_bin, dtype=np.uint16, mode="r")
         eff_seqs = min(holdout_seqs, len(mm) // seq_len)
+        if eff_seqs <= 0:
+            raise ValueError(f"Holdout bin {holdout_bin} has only {len(mm):,} tokens (< seq_len={seq_len})")
         total_bytes = compute_holdout_bytes(mm, tok, eff_seqs, seq_len)
         val_loss, val_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
         row["holdout_loss"] = round(val_loss, 5)
@@ -129,15 +191,12 @@ def eval_single_ckpt(
         if use_cuda:
             torch.cuda.empty_cache()
 
-    # 2. Exact fp32 lm-eval suite (keyed by task-set hash so changed --tasks never reuses stale JSON)
-    task_hash = hashlib.sha256(eval_sig["tasks"].encode("utf-8")).hexdigest()[:10]
-    lm_out = arm_out / f"lmeval_{task_hash}"
+    # 2. Exact IEEE fp32 lm-eval suite keyed by checkpoint content digest + task set + batch size
+    lm_out = arm_out / f"lmeval_{lmeval_cache_key(eval_sig)}"
     jsons = [] if force else sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
     if not jsons:
         lmeval_bin = str(Path(sys.executable).parent / "lm_eval")
-        env = os.environ.copy()
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = resolve_physical_gpu_id(gpu_idx)
+        env = build_lmeval_env(gpu_idx)
         use_cuda = torch.cuda.is_available() and gpu_idx >= 0
         cmd = [
             lmeval_bin,
@@ -156,7 +215,7 @@ def eval_single_ckpt(
             "--output_path",
             str(lm_out),
         ]
-        print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx}...", flush=True)
+        print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx} (NVIDIA_TF32_OVERRIDE=0)...", flush=True)
         subprocess.run(cmd, env=env, check=True)
         jsons = sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
     if not jsons:

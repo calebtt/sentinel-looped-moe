@@ -5,7 +5,7 @@ Trains a dense SentinelForCausalLM (`num_loops=1`, `num_experts=0`) from scratch
 `uint16` token stream using Muon (NS-5, IEEE fp32 with TF32 disabled) + AdamW with a
 Warmup-Stable-Decay (WSD) schedule, atomic dual-optimizer GradScaler overflow handling,
 strict deterministic kill-resume, periodic IEEE fp32 holdout BPB evaluation, GPU thermal
-guarding, and standalone HuggingFace `save_pretrained` export for direct `lm-eval` evaluation.
+guarding, and atomic standalone HuggingFace `save_pretrained` export for direct `lm-eval` evaluation.
 
 Note on cross-GPU comparability:
   Use the SAME `--amp-dtype` (and ideally the SAME GPU model) for all arms being directly compared.
@@ -26,7 +26,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+# Force PCI_BUS_ID unconditionally before importing torch so parent and child processes agree on GPU order
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
 import numpy as np
 import torch
@@ -58,6 +59,7 @@ PRESETS: dict[str, dict[str, int]] = {
 RESUME_STRICT_KEYS: tuple[str, ...] = (
     "arm",
     "preset",
+    "tokenizer",
     "seq_len",
     "total_steps",
     "decay_start_step",
@@ -69,9 +71,12 @@ RESUME_STRICT_KEYS: tuple[str, ...] = (
     "lr_muon",
     "lr_adam",
     "weight_decay",
+    "grad_clip",
     "amp_dtype",
     "allow_tf32",
-    "train_bin_sha256_head",
+    "train_bin_size_bytes",
+    "train_bin_n_seqs",
+    "train_bin_sha256",
 )
 
 
@@ -127,11 +132,16 @@ def query_gpu_temp(gpu_idx: int) -> int | None:
         return None
 
 
-def file_sha256_head(path: Path, max_bytes: int = 16 * 1024 * 1024) -> str:
+def file_sha256(path: Path, chunk_bytes: int = 4 * 1024 * 1024) -> str:
+    """Compute full-file SHA-256 hex digest in streaming chunks."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        h.update(f.read(max_bytes))
-    return h.hexdigest()[:16]
+        while True:
+            buf = f.read(chunk_bytes)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
 
 
 def build_sequence_order(n_seqs: int, seed: int) -> np.ndarray:
@@ -157,7 +167,9 @@ def load_batch_from_memmap(
 def compute_holdout_bytes(holdout_mm: np.memmap, tok, val_seqs: int, seq_len: int) -> int:
     """Compute UTF-8 byte length of decoded non-special target text (`seq[1:]`) across `val_seqs`.
 
-    Provides an exact shared denominator across all arms using the same holdout bin and tokenizer.
+    Because the numerator scores every token position (including EOS) while the denominator measures
+    UTF-8 bytes of decoded non-special text, this is an exact shared scale across all arms using the
+    same holdout bin and tokenizer (not raw-corpus uncompressed BPB).
     """
     total_bytes = 0
     for i in range(val_seqs):
@@ -178,6 +190,8 @@ def eval_holdout_bpb(
     eval_mbs: int = 8,
 ) -> tuple[float, float]:
     """Exact IEEE fp32 cross-entropy and holdout bits-per-byte on the first `val_seqs` sequences."""
+    if val_seqs <= 0:
+        raise ValueError(f"val_seqs must be positive, got {val_seqs}")
     was_training = raw_model.training
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
@@ -207,8 +221,38 @@ def eval_holdout_bpb(
     return mean_loss, bpb
 
 
+def step_optimizers(
+    raw_model: torch.nn.Module,
+    opt_muon: torch.optim.Optimizer,
+    opt_adam: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    grad_clip: float,
+    step_loss: float,
+) -> tuple[bool, float | None]:
+    """Unscale, clip, and atomically step BOTH optimizers (or neither on overflow/NaN).
+
+    Returns `(stepped, grad_norm_float_or_none)`.
+    """
+    use_scaler = scaler.is_enabled()
+    if use_scaler:
+        scaler.unscale_(opt_muon)
+        scaler.unscale_(opt_adam)
+    grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), grad_clip)
+    grad_finite = bool(torch.isfinite(grad_norm).item()) and math.isfinite(step_loss)
+    if grad_finite:
+        if use_scaler:
+            scaler.step(opt_muon)
+            scaler.step(opt_adam)
+        else:
+            opt_muon.step()
+            opt_adam.step()
+    if use_scaler:
+        scaler.update()
+    return grad_finite, (float(grad_norm.item()) if grad_finite else None)
+
+
 def validate_resume_meta(saved_meta: dict[str, Any], expected_meta: dict[str, Any]) -> None:
-    """Reject checkpoint resume if any run-defining hyperparameter, schedule, precision, or data hash differs."""
+    """Reject checkpoint resume if any run-defining hyperparameter, schedule, precision, or data digest differs."""
     mismatches = []
     for k in RESUME_STRICT_KEYS:
         if k not in saved_meta:
@@ -217,6 +261,20 @@ def validate_resume_meta(saved_meta: dict[str, Any], expected_meta: dict[str, An
             mismatches.append(f"{k}: saved={saved_meta[k]!r} != requested={expected_meta[k]!r}")
     if mismatches:
         raise ValueError("Resume checkpoint metadata mismatch:\n  - " + "\n  - ".join(mismatches))
+
+
+def check_fresh_out_dir(out_dir: Path) -> None:
+    """Refuse to overwrite/interleave existing run artifacts unless `--resume` is explicitly passed."""
+    existing = [
+        name
+        for name in ("ckpt_latest.pt", "metrics.jsonl", "hf_pre_decay", "hf_final", "summary.json")
+        if (out_dir / name).exists()
+    ]
+    if existing:
+        raise FileExistsError(
+            f"Output dir {out_dir} already contains existing run artifacts ({', '.join(existing)}). "
+            "Pass --resume to continue that run or use a new --out-dir."
+        )
 
 
 def truncate_metrics_after_step(metrics_path: Path, max_step: int) -> None:
@@ -246,13 +304,35 @@ def atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
 
 
 def export_hf_checkpoint(raw_model: SentinelForCausalLM, tok, out_dir: Path) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    raw_model.tie_weights()
-    raw_model.save_pretrained(out_dir, safe_serialization=True)
-    tok.save_pretrained(out_dir)
-    pkg_dir = REPO_ROOT / "sentinel_moe"
-    for fname in ("configuration_sentinel.py", "modeling_sentinel.py"):
-        shutil.copy2(pkg_dir / fname, out_dir / fname)
+    """Atomically write standalone HuggingFace checkpoint directory via staging dir + rename."""
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = out_dir.parent / f".{out_dir.name}.tmp.{os.getpid()}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        raw_model.tie_weights()
+        raw_model.save_pretrained(tmp_dir, safe_serialization=True)
+        tok.save_pretrained(tmp_dir)
+        pkg_dir = REPO_ROOT / "sentinel_moe"
+        for fname in ("configuration_sentinel.py", "modeling_sentinel.py"):
+            shutil.copy2(pkg_dir / fname, tmp_dir / fname)
+        if out_dir.exists():
+            backup_dir = out_dir.parent / f".{out_dir.name}.old.{os.getpid()}"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            os.replace(out_dir, backup_dir)
+            try:
+                os.replace(tmp_dir, out_dir)
+            except Exception:
+                os.replace(backup_dir, out_dir)
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        else:
+            os.replace(tmp_dir, out_dir)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 def set_optimizer_lrs(
@@ -318,6 +398,9 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("total_tokens must be >= global_batch_tokens")
     decay_start_step = get_decay_start_step(total_steps, args.warmup_frac, args.decay_frac)
 
+    if not args.resume:
+        check_fresh_out_dir(args.out_dir)
+
     use_cuda = torch.cuda.is_available() and args.gpu >= 0
     device = torch.device(f"cuda:{args.gpu}" if use_cuda else "cpu")
     # Explicitly disable TF32 so fp32 Newton-Schulz and fp32 holdout BPB are true IEEE fp32 on all GPUs
@@ -347,6 +430,9 @@ def main(argv: list[str] | None = None) -> None:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+    if not args.train_bin.exists():
+        raise FileNotFoundError(f"Training bin not found: {args.train_bin}")
+    train_bin_size = args.train_bin.stat().st_size
     train_mm = np.memmap(args.train_bin, dtype=np.uint16, mode="r")
     n_seqs = len(train_mm) // args.seq_len
     needed_seqs = total_steps * global_batch_seqs
@@ -358,13 +444,18 @@ def main(argv: list[str] | None = None) -> None:
 
     val_mm = None
     val_total_bytes = 0
-    if args.val_bin is not None and args.val_bin.exists():
+    eff_val_seqs = 0
+    if args.val_bin is not None:
+        if not args.val_bin.exists():
+            raise FileNotFoundError(f"Validation bin not found: {args.val_bin}")
         val_mm = np.memmap(args.val_bin, dtype=np.uint16, mode="r")
         avail_val_seqs = len(val_mm) // args.seq_len
         eff_val_seqs = min(args.val_seqs, avail_val_seqs)
+        if eff_val_seqs <= 0:
+            raise ValueError(
+                f"Validation bin {args.val_bin} has only {len(val_mm):,} tokens (< seq_len={args.seq_len})"
+            )
         val_total_bytes = compute_holdout_bytes(val_mm, tok, eff_val_seqs, args.seq_len)
-    else:
-        eff_val_seqs = 0
 
     torch.manual_seed(args.seed)
     if use_cuda:
@@ -406,6 +497,7 @@ def main(argv: list[str] | None = None) -> None:
     meta = {
         "arm": args.arm,
         "preset": args.preset,
+        "tokenizer": args.tokenizer,
         "params_total": n_params,
         "params_nonemb": n_nonemb,
         "gpu_idx": args.gpu,
@@ -427,8 +519,11 @@ def main(argv: list[str] | None = None) -> None:
         "lr_muon": args.lr_muon,
         "lr_adam": args.lr_adam,
         "weight_decay": args.weight_decay,
+        "grad_clip": args.grad_clip,
         "train_bin": str(args.train_bin),
-        "train_bin_sha256_head": file_sha256_head(args.train_bin),
+        "train_bin_size_bytes": int(train_bin_size),
+        "train_bin_n_seqs": int(n_seqs),
+        "train_bin_sha256": file_sha256(args.train_bin),
     }
 
     start_step = 0
@@ -505,23 +600,10 @@ def main(argv: list[str] | None = None) -> None:
                 loss.backward()
             step_loss_t.add_(loss.detach().float())
 
-        if use_scaler:
-            scaler.unscale_(opt_muon)
-            scaler.unscale_(opt_adam)
-        grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
         step_loss = float(step_loss_t.item())
-        grad_finite = bool(torch.isfinite(grad_norm).item()) and math.isfinite(step_loss)
-        if grad_finite:
-            if use_scaler:
-                scaler.step(opt_muon)
-                scaler.step(opt_adam)
-            else:
-                opt_muon.step()
-                opt_adam.step()
-        else:
+        stepped, grad_norm_val = step_optimizers(raw_model, opt_muon, opt_adam, scaler, args.grad_clip, step_loss)
+        if not stepped:
             skipped_steps += 1
-        if use_scaler:
-            scaler.update()
 
         tokens_seen += args.global_batch_tokens
         toks_since_log += args.global_batch_tokens
@@ -543,7 +625,7 @@ def main(argv: list[str] | None = None) -> None:
                 "tokens": tokens_seen,
                 "train_loss": round(avg_loss, 5),
                 "lr_scale": round(scale, 5),
-                "grad_norm": round(float(grad_norm.item()), 4) if grad_finite else None,
+                "grad_norm": round(grad_norm_val, 4) if grad_norm_val is not None else None,
                 "skipped_steps": skipped_steps,
                 "tok_per_s": round(tps, 1),
                 "gpu_temp_c": temp_c,

@@ -278,16 +278,33 @@ def test_m1_wsd_schedule_and_dense_screen_helpers(tmp_path):
 
     # Strict resume metadata validation rejects mismatches
     good_meta = {
-        "arm": "a", "preset": "91m", "seq_len": 1024, "total_steps": 100, "decay_start_step": 85,
-        "warmup_frac": 0.03, "decay_frac": 0.15, "global_batch_tokens": 131072, "grad_accum": 8,
-        "seed": 42, "lr_muon": 3e-3, "lr_adam": 1.5e-3, "weight_decay": 0.1,
-        "amp_dtype": "fp16", "allow_tf32": False, "train_bin_sha256_head": "deadbeef",
+        "arm": "a", "preset": "91m", "tokenizer": "tok-v1", "seq_len": 1024, "total_steps": 100,
+        "decay_start_step": 85, "warmup_frac": 0.03, "decay_frac": 0.15, "global_batch_tokens": 131072,
+        "grad_accum": 8, "seed": 42, "lr_muon": 3e-3, "lr_adam": 1.5e-3, "weight_decay": 0.1,
+        "grad_clip": 1.0, "amp_dtype": "fp16", "allow_tf32": False, "train_bin_size_bytes": 4096,
+        "train_bin_n_seqs": 2, "train_bin_sha256": "deadbeef" * 8,
     }
     validate_resume_meta(good_meta, dict(good_meta))
-    for bad_k, bad_v in [("total_steps", 200), ("seed", 99), ("amp_dtype", "bf16"), ("train_bin_sha256_head", "0000")]:
+    for bad_k, bad_v in [
+        ("total_steps", 200),
+        ("seed", 99),
+        ("amp_dtype", "bf16"),
+        ("grad_clip", 0.5),
+        ("tokenizer", "tok-v2"),
+        ("train_bin_n_seqs", 3),
+        ("train_bin_sha256", "0000" * 16),
+    ]:
         bad_meta = dict(good_meta, **{bad_k: bad_v})
         with pytest.raises(ValueError, match=bad_k):
             validate_resume_meta(bad_meta, good_meta)
+
+    # Fresh output directory guard refuses to interleave existing runs
+    from scripts.train_m1_screen import check_fresh_out_dir
+    used_dir = tmp_path / "existing_run"
+    used_dir.mkdir()
+    (used_dir / "metrics.jsonl").write_text('{"step": 1}\n')
+    with pytest.raises(FileExistsError):
+        check_fresh_out_dir(used_dir)
 
     # Physical GPU mapping under CUDA_VISIBLE_DEVICES
     assert resolve_physical_gpu_id(0, "1,0") == "1"
@@ -300,21 +317,48 @@ def test_m1_wsd_schedule_and_dense_screen_helpers(tmp_path):
     truncate_metrics_after_step(mpath, 2)
     assert [json.loads(ln)["step"] for ln in mpath.read_text().splitlines()] == [1, 2]
 
-    # Core-9 average requires all 9 tasks
+    # Core-9 average requires all 9 tasks & extract_metric respects fallback order
+    from scripts.eval_m1_screen import _eval_config_sig, build_lmeval_env, extract_metric, lmeval_cache_key
     full_m = {k: 50.0 for k in CORE9_KEYS}
     assert compute_core9_avg(full_m) == (50.0, 9)
     partial_m = dict(full_m, mmlu=None)
     assert compute_core9_avg(partial_m) == (None, 8)
+    assert extract_metric({"acc_norm,none": 0.42, "acc,none": 0.35}, ("acc_norm,none", "acc,none")) == 42.0
+    assert extract_metric({"acc,none": 0.35}, ("acc_norm,none", "acc,none")) == 35.0
+    assert extract_metric({}, ("acc_norm,none", "acc,none")) is None
+
+    # Eval cache key invalidates on checkpoint overwrite, different dir, or different tasks; TF32 disabled in child env
+    ckpt_a = tmp_path / "ckpt_a"
+    ckpt_a.mkdir()
+    (ckpt_a / "model.safetensors").write_bytes(b"weights_v1")
+    (ckpt_a / "config.json").write_text('{"a": 1}')
+    hold_p = tmp_path / "hold.bin"
+    hold_p.write_bytes(b"12345678")
+    sig1 = _eval_config_sig(ckpt_a, hold_p, 4, 16, "arc_easy,piqa", 16)
+    key1 = lmeval_cache_key(sig1)
+    # Overwrite checkpoint bytes in-place -> digest & lm_eval cache key MUST change!
+    (ckpt_a / "model.safetensors").write_bytes(b"weights_v2")
+    sig2 = _eval_config_sig(ckpt_a, hold_p, 4, 16, "arc_easy,piqa", 16)
+    assert sig1["ckpt_digest"] != sig2["ckpt_digest"]
+    assert lmeval_cache_key(sig2) != key1
+    # Missing holdout raises loudly instead of silently skipping BPB
+    with pytest.raises(FileNotFoundError):
+        _eval_config_sig(ckpt_a, tmp_path / "missing.bin", 4, 16, "arc_easy", 16)
+    child_env = build_lmeval_env(0, {"CUDA_VISIBLE_DEVICES": "1,0"})
+    assert child_env["NVIDIA_TF32_OVERRIDE"] == "0"
+    assert child_env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert child_env["CUDA_VISIBLE_DEVICES"] == "1"
 
 
-def test_m1_cpu_kill_resume_bit_parity_and_tf32_guard(tmp_path):
-    """Verify kill-resume produces bit-identical weights to an uninterrupted run and keeps allow_tf32=False."""
+def test_m1_cpu_kill_resume_bit_parity_and_scaler_overflow(tmp_path):
+    """Verify kill-resume bit parity, MuonNS5 legacy load_state_dict compat, and atomic dual-opt overflow skip."""
     import numpy as np
     from scripts.train_m1_screen import (
         atomic_torch_save,
         build_sequence_order,
         load_batch_from_memmap,
         set_optimizer_lrs,
+        step_optimizers,
         wsd_lr_scale,
     )
 
@@ -329,6 +373,7 @@ def test_m1_cpu_kill_resume_bit_parity_and_tf32_guard(tmp_path):
         torch.manual_seed(42)
         m = SentinelForCausalLM(cfg)
         opt_m, opt_a = build_muon_adamw_optimizers(m, lr_muon=3e-3, lr_adam=1.5e-3, muon_use_bf16=False)
+        scaler = torch.amp.GradScaler("cuda", enabled=False)
         if ckpt_in is not None:
             ck = torch.load(ckpt_in, map_location="cpu", weights_only=False)
             m.load_state_dict(ck["model_state"])
@@ -342,11 +387,11 @@ def test_m1_cpu_kill_resume_bit_parity_and_tf32_guard(tmp_path):
             opt_m.zero_grad(set_to_none=True)
             opt_a.zero_grad(set_to_none=True)
             x = load_batch_from_memmap(mm, order, step * 2, 2, 16)
-            m(input_ids=x, labels=x, chunked_loss=True, loss_chunk_tokens=16).loss.backward()
-            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            loss = m(input_ids=x, labels=x, chunked_loss=True, loss_chunk_tokens=16).loss
+            loss.backward()
             assert torch.backends.cuda.matmul.allow_tf32 is False
-            opt_m.step()
-            opt_a.step()
+            stepped, gn = step_optimizers(m, opt_m, opt_a, scaler, 1.0, float(loss.item()))
+            assert stepped and gn is not None
         if ckpt_out is not None:
             atomic_torch_save(
                 {
@@ -367,26 +412,35 @@ def test_m1_cpu_kill_resume_bit_parity_and_tf32_guard(tmp_path):
     for (k1, v1), (k2, v2) in zip(m_full.state_dict().items(), m_resumed.state_dict().items()):
         assert k1 == k2 and torch.equal(v1, v2), f"Mismatch on {k1}"
 
-    # Verify atomic dual-optimizer GradScaler skip when only one optimizer has an inf gradient (CUDA if available)
+    # Verify MuonNS5 backward compatibility when legacy checkpoint param_group lacks `use_bf16`
+    m_leg = SentinelForCausalLM(cfg)
+    opt_m_leg, _ = build_muon_adamw_optimizers(m_leg)
+    sd = opt_m_leg.state_dict()
+    for g in sd["param_groups"]:
+        g.pop("use_bf16", None)
+    opt_m_leg.load_state_dict(sd)
+    x_leg = torch.randint(0, cfg.vocab_size, (2, 16))
+    m_leg(input_ids=x_leg, labels=x_leg).loss.backward()
+    opt_m_leg.step()
+
+    # Verify production step_optimizers() atomically skips BOTH MuonNS5 & AdamW on fp16 GradScaler overflow
     if torch.cuda.is_available():
-        p1 = torch.nn.Parameter(torch.ones(4, device="cuda"))
-        p2 = torch.nn.Parameter(torch.ones(4, device="cuda"))
-        o1 = torch.optim.SGD([p1], lr=0.1)
-        o2 = torch.optim.SGD([p2], lr=0.1)
-        sc = torch.amp.GradScaler("cuda", init_scale=1024.0)
-        sc.scale((p1 + p2).sum()).backward()
-        p1.grad[0] = float("inf")
-        sc.unscale_(o1)
-        sc.unscale_(o2)
-        gn = torch.nn.utils.clip_grad_norm_([p1, p2], 1.0)
-        assert not torch.isfinite(gn)
-        if torch.isfinite(gn):
-            sc.step(o1)
-            sc.step(o2)
-        sc.update()
-        assert torch.equal(p1.detach(), torch.ones(4, device="cuda"))
-        assert torch.equal(p2.detach(), torch.ones(4, device="cuda"))
+        m_ov = SentinelForCausalLM(cfg).cuda()
+        opt_m_ov, opt_a_ov = build_muon_adamw_optimizers(m_ov, lr_muon=1e-2, lr_adam=1e-2, muon_use_bf16=False)
+        sc = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=True)
+        before = {k: v.detach().clone() for k, v in m_ov.state_dict().items()}
+        x_ov = torch.randint(0, cfg.vocab_size, (2, 16), device="cuda")
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            loss_ov = m_ov(input_ids=x_ov, labels=x_ov, chunked_loss=True).loss
+        sc.scale(loss_ov).backward()
+        # Inject inf ONLY into a Muon 2D weight grad (AdamW grads stay finite!)
+        opt_m_ov.param_groups[0]["params"][0].grad.fill_(float("inf"))
+        stepped, gn = step_optimizers(m_ov, opt_m_ov, opt_a_ov, sc, 1.0, float(loss_ov.item()))
+        assert not stepped and gn is None
         assert sc.get_scale() == 512.0
+        for k, v in m_ov.state_dict().items():
+            assert torch.equal(v, before[k]), f"Parameter {k} mutated despite overflow!"
+
 
 
 

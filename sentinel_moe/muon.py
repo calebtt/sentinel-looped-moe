@@ -71,7 +71,7 @@ class MuonNS5(Optimizer):
             nesterov = group["nesterov"]
             wd = group["weight_decay"]
             ns_steps = group["ns_steps"]
-            use_bf16 = group["use_bf16"]
+            use_bf16 = group.get("use_bf16", None)
             for p in group["params"]:
                 g = p.grad
                 if g is None:
