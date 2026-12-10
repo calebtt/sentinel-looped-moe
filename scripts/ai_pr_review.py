@@ -41,6 +41,7 @@ REVIEW_TEMPLATE = """You are reviewing a small, surgical Pull Request for `{repo
 ```
 
 ## Review Instructions
+Do NOT edit files or run pytest/shell tests (test output is already attached above).
 Be strict, concise, and concrete. Check for:
 1. Silent numerical/ML bugs (autograd, dtype/bf16/fp16, activation checkpointing recompute, MoE routing/bias drift, optimizer state/empty slices).
 2. Edge cases, API/checkpoint backward-compatibility breaks, or subtle PyTorch/torch.compile traps.
@@ -78,13 +79,28 @@ def clean_cli_noise(text: str) -> str:
     return text.strip()
 
 
-def run_grok(prompt_file: Path, cwd: Path, grok_bin: str, session_id: str | None, timeout: int) -> tuple[str, str, float]:
+def run_grok(
+    prompt_file: Path,
+    cwd: Path,
+    grok_bin: str,
+    grok_model: str,
+    session_id: str | None,
+    fork_session: bool,
+    timeout: int,
+) -> tuple[str, str, float]:
     t0 = time.time()
     cmd = [grok_bin]
+    if grok_model:
+        cmd += ["-m", grok_model]
     if session_id:
         cmd += ["-r", session_id]
+        if fork_session:
+            cmd += ["--fork-session"]
     cmd += ["--always-approve", "--no-subagents", "--no-plan", "--prompt-file", str(prompt_file)]
-    rc, out = run_capture(cmd, cwd=cwd, timeout=timeout)
+    try:
+        rc, out = run_capture(cmd, cwd=cwd, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "Grok", f"VERDICT: REQUEST_CHANGES\n\n[P0] Grok CLI timed out after {timeout}s.", time.time() - t0
     dt = time.time() - t0
     cleaned = clean_cli_noise(out)
     if rc != 0 and not cleaned:
@@ -97,7 +113,10 @@ def run_claude(prompt_text: str, cwd: Path, claude_bin: str, session_id: str | N
     cmd = [claude_bin, "-p", "--permission-mode", "plan"]
     if session_id:
         cmd += ["-r", session_id]
-    rc, out = run_capture(cmd, cwd=cwd, stdin_text=prompt_text, timeout=timeout)
+    try:
+        rc, out = run_capture(cmd, cwd=cwd, stdin_text=prompt_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return "Claude", f"VERDICT: REQUEST_CHANGES\n\n[P0] Claude CLI timed out after {timeout}s.", time.time() - t0
     dt = time.time() - t0
     cleaned = clean_cli_noise(out)
     if rc != 0 and not cleaned:
@@ -112,8 +131,10 @@ def main() -> None:
     ap.add_argument("--diff", default="main...HEAD", help="Local git diff range if --pr is not set")
     ap.add_argument("--test-cmd", default="", help="Optional test command to run and attach output")
     ap.add_argument("--grok-bin", default=os.environ.get("GROK_BIN", shutil.which("grok") or "grok"))
+    ap.add_argument("--grok-model", default=os.environ.get("GROK_REVIEW_MODEL", "grok-4.7-build-fast"))
     ap.add_argument("--claude-bin", default=os.environ.get("CLAUDE_BIN", shutil.which("claude") or "claude"))
     ap.add_argument("--grok-session", default=os.environ.get("GROK_REVIEW_SESSION", ""))
+    ap.add_argument("--fork-grok-session", action="store_true", help="Pass --fork-session when resuming a warm Grok session")
     ap.add_argument("--claude-session", default=os.environ.get("CLAUDE_REVIEW_SESSION", ""))
     ap.add_argument("--post-to-github", action="store_true", help="Post each model review as a GitHub PR comment")
     ap.add_argument("--out", default="", help="Optional path to save combined markdown review")
@@ -172,7 +193,16 @@ def main() -> None:
         results: list[tuple[str, str, float]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             futs = [
-                ex.submit(run_grok, prompt_path, cwd, args.grok_bin, args.grok_session or None, args.timeout),
+                ex.submit(
+                    run_grok,
+                    prompt_path,
+                    cwd,
+                    args.grok_bin,
+                    args.grok_model,
+                    args.grok_session or None,
+                    args.fork_grok_session,
+                    args.timeout,
+                ),
                 ex.submit(run_claude, prompt_text, cwd, args.claude_bin, args.claude_session or None, args.timeout),
             ]
             for fut in concurrent.futures.as_completed(futs):
