@@ -440,7 +440,16 @@ def main(argv: list[str] | None = None) -> None:
     else:
         gpu_name = "cpu"
 
-    if not use_cuda or args.amp_dtype == "fp32":
+    if not use_cuda:
+        if args.amp_dtype != "fp32":
+            raise RuntimeError(
+                f"--amp-dtype {args.amp_dtype} requires CUDA, but running on CPU (gpu={args.gpu}). "
+                "Pass --amp-dtype fp32 explicitly for CPU runs."
+            )
+        amp_dtype = torch.float32
+        use_amp = False
+        amp_label = "fp32"
+    elif args.amp_dtype == "fp32":
         amp_dtype = torch.float32
         use_amp = False
         amp_label = "fp32"
@@ -490,8 +499,11 @@ def main(argv: list[str] | None = None) -> None:
         torch.cuda.manual_seed_all(args.seed)
 
     preset = PRESETS[args.preset]
+    vocab_size = 50304
+    if hasattr(tok, "__len__") and len(tok) > vocab_size:
+        raise ValueError(f"Tokenizer vocab length ({len(tok)}) exceeds model vocab_size ({vocab_size})")
     cfg = SentinelConfig(
-        vocab_size=50304,
+        vocab_size=vocab_size,
         hidden_size=preset["hidden_size"],
         intermediate_size=preset["intermediate_size"],
         num_hidden_layers=preset["num_hidden_layers"],
@@ -522,6 +534,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
+    print(f"[hash] computing full SHA-256 of {args.train_bin} ({train_bin_size / (1024**3):.2f} GiB)...", flush=True)
+    train_bin_sha256 = file_sha256(args.train_bin)
+
     meta = {
         "arm": args.arm,
         "preset": args.preset,
@@ -551,7 +566,7 @@ def main(argv: list[str] | None = None) -> None:
         "train_bin": str(args.train_bin),
         "train_bin_size_bytes": int(train_bin_size),
         "train_bin_n_seqs": int(n_seqs),
-        "train_bin_sha256": file_sha256(args.train_bin),
+        "train_bin_sha256": train_bin_sha256,
         "val_bin": str(args.val_bin) if args.val_bin is not None else None,
         "val_bin_sha256": val_bin_sha256,
         "val_seqs": int(eff_val_seqs),
@@ -561,6 +576,7 @@ def main(argv: list[str] | None = None) -> None:
     tokens_seen = 0
     skipped_steps = 0
     best_val_bpb = float("inf")
+    prev_elapsed_s = 0.0
     metrics_path = args.out_dir / "metrics.jsonl"
     if args.resume and ckpt_latest.exists():
         ckpt = torch.load(ckpt_latest, map_location="cpu", weights_only=False)
@@ -575,6 +591,7 @@ def main(argv: list[str] | None = None) -> None:
         tokens_seen = int(ckpt["tokens_seen"])
         skipped_steps = int(ckpt.get("skipped_steps", 0))
         best_val_bpb = float(ckpt.get("best_val_bpb", float("inf")))
+        prev_elapsed_s = float(ckpt.get("elapsed_s", 0.0))
         if "torch_rng" in ckpt:
             torch.set_rng_state(ckpt["torch_rng"])
         if use_cuda and "cuda_rng" in ckpt and ckpt["cuda_rng"] is not None:
@@ -585,7 +602,11 @@ def main(argv: list[str] | None = None) -> None:
             print(f"[skip] run already completed at step {start_step:,}/{total_steps:,}", flush=True)
             return
 
-    model: torch.nn.Module = torch.compile(raw_model) if (args.compile and use_cuda) else raw_model
+    # Disable CUDA graphs under torch.compile so interleaved eager eval_holdout_bpb / export_hf_checkpoint
+    # cannot alias or overwrite Inductor static CUDA-graph buffers.
+    model: torch.nn.Module = (
+        torch.compile(raw_model, options={"triton.cudagraphs": False}) if (args.compile and use_cuda) else raw_model
+    )
     (args.out_dir / "train_meta.json").write_text(json.dumps(meta, indent=2))
     print(
         f"[init] arm={args.arm} preset={args.preset} ({n_params/1e6:.1f}M/{n_nonemb/1e6:.1f}M nonemb) | "
@@ -707,6 +728,7 @@ def main(argv: list[str] | None = None) -> None:
                 "tokens_seen": tokens_seen,
                 "skipped_steps": skipped_steps,
                 "best_val_bpb": best_val_bpb,
+                "elapsed_s": prev_elapsed_s + (time.perf_counter() - t_run),
                 "model_state": raw_model.state_dict(),
                 "opt_muon_state": opt_muon.state_dict(),
                 "opt_adam_state": opt_adam.state_dict(),
@@ -719,13 +741,14 @@ def main(argv: list[str] | None = None) -> None:
 
     hf_final = args.out_dir / "hf_final"
     export_hf_checkpoint(raw_model, tok, hf_final)
+    total_elapsed_s = prev_elapsed_s + (time.perf_counter() - t_run)
     summary = {
         **meta,
         "final_step": total_steps,
         "final_tokens": tokens_seen,
         "skipped_steps": skipped_steps,
         "best_val_bpb": round(best_val_bpb, 5) if math.isfinite(best_val_bpb) else None,
-        "total_elapsed_h": round((time.perf_counter() - t_run) / 3600.0, 3),
+        "total_elapsed_h": round(total_elapsed_s / 3600.0, 3),
         "hf_final": str(hf_final),
     }
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))

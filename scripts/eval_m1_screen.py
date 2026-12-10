@@ -43,6 +43,17 @@ from scripts.train_m1_screen import (  # noqa: E402
 DEFAULT_TASKS = (
     "arc_easy,arc_challenge,hellaswag,piqa,winogrande,openbookqa,sciq,boolq,lambada_openai,mmlu"
 )
+CORE9_TASK_NAMES: tuple[str, ...] = (
+    "arc_easy",
+    "arc_challenge",
+    "hellaswag",
+    "piqa",
+    "winogrande",
+    "openbookqa",
+    "sciq",
+    "boolq",
+    "mmlu",
+)
 CORE9_KEYS: tuple[str, ...] = (
     "arc_e",
     "arc_c",
@@ -53,6 +64,14 @@ CORE9_KEYS: tuple[str, ...] = (
     "sciq",
     "boolq",
     "mmlu",
+)
+LMEVAL_IEEE_FP32_BOOTSTRAP = (
+    "import sys, torch; "
+    "torch.backends.cuda.matmul.allow_tf32 = False; "
+    "torch.backends.cudnn.allow_tf32 = False; "
+    "from lm_eval.__main__ import cli_evaluate; "
+    "sys.argv = ['lm_eval'] + sys.argv[1:]; "
+    "cli_evaluate()"
 )
 
 
@@ -149,6 +168,48 @@ def build_lmeval_env(gpu_idx: int, base_env: dict[str, str] | None = None) -> di
     return env
 
 
+def build_lmeval_cmd(
+    ckpt_dir: Path,
+    tasks: str,
+    batch_size: int,
+    seed: int,
+    use_cuda: bool,
+    lm_out: Path,
+) -> list[str]:
+    ckpt_str = str(ckpt_dir)
+    if "," in ckpt_str:
+        raise ValueError(f"Checkpoint path cannot contain commas for lm_eval --model_args: {ckpt_str!r}")
+    return [
+        sys.executable,
+        "-c",
+        LMEVAL_IEEE_FP32_BOOTSTRAP,
+        "--model",
+        "hf",
+        "--model_args",
+        f"pretrained={ckpt_str},dtype=float32,trust_remote_code=True",
+        "--tasks",
+        tasks,
+        "--batch_size",
+        str(batch_size),
+        "--seed",
+        str(seed),
+        "--device",
+        "cuda:0" if use_cuda else "cpu",
+        "--output_path",
+        str(lm_out),
+    ]
+
+
+def _lookup_task_res(lm_payload: dict[str, Any], task_name: str) -> dict[str, Any]:
+    results = lm_payload.get("results", {})
+    if task_name in results and isinstance(results[task_name], dict):
+        return results[task_name]
+    groups = lm_payload.get("groups", {})
+    if task_name in groups and isinstance(groups[task_name], dict):
+        return groups[task_name]
+    return {}
+
+
 def eval_single_ckpt(
     name: str,
     ckpt_dir: Path,
@@ -206,52 +267,36 @@ def eval_single_ckpt(
     if not jsons:
         env = build_lmeval_env(gpu_idx)
         use_cuda = torch.cuda.is_available() and gpu_idx >= 0
-        cmd = [
-            sys.executable,
-            "-m",
-            "lm_eval",
-            "--model",
-            "hf",
-            "--model_args",
-            f"pretrained={ckpt_dir},dtype=float32,trust_remote_code=True",
-            "--tasks",
-            tasks,
-            "--batch_size",
-            str(batch_size),
-            "--seed",
-            str(eval_sig["seed"]),
-            "--device",
-            "cuda:0" if use_cuda else "cpu",
-            "--output_path",
-            str(lm_out),
-        ]
-        print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx} (NVIDIA_TF32_OVERRIDE=0)...", flush=True)
+        cmd = build_lmeval_cmd(ckpt_dir, tasks, batch_size, eval_sig["seed"], use_cuda, lm_out)
+        print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx} (IEEE fp32, allow_tf32=False)...", flush=True)
         subprocess.run(cmd, env=env, check=True)
         jsons = sorted(glob.glob(str(lm_out / "**" / "*.json"), recursive=True))
     if not jsons:
         raise RuntimeError(f"lm_eval produced no result JSON under {lm_out}")
 
     latest_json = max(jsons, key=lambda p: os.path.getmtime(p))
-    lm_res = json.loads(Path(latest_json).read_text())["results"]
+    lm_payload = json.loads(Path(latest_json).read_text())
     metrics: dict[str, Any] = {
-        "arc_e": extract_metric(lm_res.get("arc_easy", {}), ("acc_norm,none", "acc,none")),
-        "arc_c": extract_metric(lm_res.get("arc_challenge", {}), ("acc_norm,none", "acc,none")),
-        "hellaswag": extract_metric(lm_res.get("hellaswag", {}), ("acc_norm,none", "acc,none")),
-        "piqa": extract_metric(lm_res.get("piqa", {}), ("acc_norm,none", "acc,none")),
-        "winogrande": extract_metric(lm_res.get("winogrande", {}), ("acc,none",)),
-        "openbookqa": extract_metric(lm_res.get("openbookqa", {}), ("acc_norm,none", "acc,none")),
-        "sciq": extract_metric(lm_res.get("sciq", {}), ("acc_norm,none", "acc,none")),
-        "boolq": extract_metric(lm_res.get("boolq", {}), ("acc,none",)),
-        "lambada": extract_metric(lm_res.get("lambada_openai", {}), ("acc,none",)),
-        "mmlu": extract_metric(lm_res.get("mmlu", {}), ("acc,none",)),
+        "arc_e": extract_metric(_lookup_task_res(lm_payload, "arc_easy"), ("acc_norm,none", "acc,none")),
+        "arc_c": extract_metric(_lookup_task_res(lm_payload, "arc_challenge"), ("acc_norm,none", "acc,none")),
+        "hellaswag": extract_metric(_lookup_task_res(lm_payload, "hellaswag"), ("acc_norm,none", "acc,none")),
+        "piqa": extract_metric(_lookup_task_res(lm_payload, "piqa"), ("acc_norm,none", "acc,none")),
+        "winogrande": extract_metric(_lookup_task_res(lm_payload, "winogrande"), ("acc,none",)),
+        "openbookqa": extract_metric(_lookup_task_res(lm_payload, "openbookqa"), ("acc_norm,none", "acc,none")),
+        "sciq": extract_metric(_lookup_task_res(lm_payload, "sciq"), ("acc_norm,none", "acc,none")),
+        "boolq": extract_metric(_lookup_task_res(lm_payload, "boolq"), ("acc,none",)),
+        "lambada": extract_metric(_lookup_task_res(lm_payload, "lambada_openai"), ("acc,none",)),
+        "mmlu": extract_metric(_lookup_task_res(lm_payload, "mmlu"), ("acc,none",)),
     }
     avg_core9, n_present = compute_core9_avg(metrics)
     metrics["n_core9_present"] = n_present
     metrics["avg_core9"] = avg_core9
-    if avg_core9 is None:
-        print(
-            f"[WARN] {name}: only {n_present}/{len(CORE9_KEYS)} core-9 tasks present; avg_core9 left as None",
-            flush=True,
+    requested_set = {t.strip() for t in tasks.split(",") if t.strip()}
+    if set(CORE9_TASK_NAMES).issubset(requested_set) and avg_core9 is None:
+        missing = [k for k in CORE9_KEYS if metrics.get(k) is None]
+        raise RuntimeError(
+            f"All 9 core tasks were requested for {name}, but lm_eval output ({latest_json}) "
+            f"was missing metrics for: {missing}"
         )
     row["metrics"] = metrics
     res_json.write_text(json.dumps(row, indent=2))

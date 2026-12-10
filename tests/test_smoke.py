@@ -430,18 +430,46 @@ def test_m1_main_cpu_kill_resume_and_legacy_muon(tmp_path, monkeypatch):
         with open(out_kill / "metrics.jsonl", "a") as f:
             f.write(json.dumps({"step": 3, "train_loss": 999.0}) + "\n")
 
-        # Resume to step 4 and verify bit-exact weight parity with uninterrupted run + no duplicate step-3 row
+        # Resume to step 4 and verify bit-exact weight & optimizer parity with uninterrupted run + no duplicate step-3 row
         tms.main(base_args + ["--out-dir", str(out_kill), "--resume"])
         m_full = SentinelForCausalLM.from_pretrained(out_full / "hf_final")
         m_kill = SentinelForCausalLM.from_pretrained(out_kill / "hf_final")
-        for (k1, v1), (k2, v2) in zip(m_full.state_dict().items(), m_kill.state_dict().items()):
-            assert k1 == k2 and torch.equal(v1, v2), f"Resume weight mismatch on {k1}"
+        sd_full, sd_kill = m_full.state_dict(), m_kill.state_dict()
+        assert set(sd_full.keys()) == set(sd_kill.keys())
+        for k in sd_full:
+            assert torch.equal(sd_full[k], sd_kill[k]), f"Resume weight mismatch on {k}"
+        ck_full = torch.load(out_full / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+        ck_kill = torch.load(out_kill / "ckpt_latest.pt", map_location="cpu", weights_only=False)
+        for opt_key in ("opt_muon_state", "opt_adam_state"):
+            assert set(ck_full[opt_key]["state"].keys()) == set(ck_kill[opt_key]["state"].keys())
+            for pid, st1 in ck_full[opt_key]["state"].items():
+                st2 = ck_kill[opt_key]["state"][pid]
+                for sk, sv in st1.items():
+                    if torch.is_tensor(sv):
+                        assert torch.equal(sv, st2[sk]), f"Optimizer {opt_key}[{pid}][{sk}] mismatch"
+
+        # Verify AutoModelForCausalLM remote-code load path preserves tied weights and matches holdout loss
+        from transformers import AutoModelForCausalLM
+        m_auto = AutoModelForCausalLM.from_pretrained(out_full / "hf_final", trust_remote_code=True).to(dtype=torch.float32)
+        assert m_auto.lm_head.weight.data_ptr() == m_auto.embed_tokens.weight.data_ptr()
+        val_mm = np.memmap(val_bin, dtype=np.uint16, mode="r")
+        l_ref, _ = tms.eval_holdout_bpb(m_full, val_mm, 4, 16, 100, torch.device("cpu"))
+        l_auto, _ = tms.eval_holdout_bpb(m_auto, val_mm, 4, 16, 100, torch.device("cpu"))
+        assert abs(l_ref - l_auto) < 1e-6
+
         step_rows = [json.loads(ln) for ln in (out_kill / "metrics.jsonl").read_text().splitlines() if "train_loss" in ln]
         assert [r["step"] for r in step_rows] == [1, 2, 3, 4]
         assert all(r["train_loss"] != 999.0 for r in step_rows)
 
         # No-op resume after completion succeeds cleanly
         tms.main(base_args + ["--out-dir", str(out_kill), "--resume"])
+
+        # --amp-dtype fp16 on CPU must fail loudly rather than silently downgrading
+        with pytest.raises(RuntimeError, match="requires CUDA"):
+            tms.main(
+                [a if a != "fp32" else "fp16" for a in base_args]
+                + ["--out-dir", str(tmp_path / "bad_cpu_fp16")]
+            )
 
         # --resume in a dirty dir without ckpt_latest.pt raises FileExistsError
         dirty_dir = tmp_path / "dirty_no_ckpt"
@@ -452,6 +480,57 @@ def test_m1_main_cpu_kill_resume_and_legacy_muon(tmp_path, monkeypatch):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul
         torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+    # Verify eval_single_ckpt end-to-end with mocked lm_eval subprocess: argv, groups fallback, cache hit, --force
+    import scripts.eval_m1_screen as ems
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_subproc(cmd, env=None, check=True):
+        calls.append((cmd, dict(env or {})))
+        out_idx = cmd.index("--output_path") + 1
+        out_p = tms.Path(cmd[out_idx])
+        out_p.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "results": {
+                "arc_easy": {"acc_norm,none": 0.50},
+                "arc_challenge": {"acc_norm,none": 0.30},
+                "hellaswag": {"acc_norm,none": 0.40},
+                "piqa": {"acc_norm,none": 0.60},
+                "winogrande": {"acc,none": 0.55},
+                "openbookqa": {"acc_norm,none": 0.35},
+                "sciq": {"acc_norm,none": 0.70},
+                "boolq": {"acc,none": 0.65},
+                "lambada_openai": {"acc,none": 0.25},
+            },
+            "groups": {"mmlu": {"acc,none": 0.45}},
+        }
+        (out_p / "results.json").write_text(json.dumps(payload))
+
+    monkeypatch.setattr(ems.subprocess, "run", _fake_subproc)
+    eval_out = tmp_path / "eval_out"
+    r1 = ems.eval_single_ckpt(
+        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+        holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=False,
+    )
+    assert len(calls) == 1
+    cmd0, env0 = calls[0]
+    assert "allow_tf32 = False" in cmd0[2]
+    assert "dtype=float32" in cmd0[cmd0.index("--model_args") + 1]
+    assert env0["NVIDIA_TF32_OVERRIDE"] == "0"
+    assert r1["metrics"]["mmlu"] == 45.0
+    assert r1["metrics"]["avg_core9"] == 50.0
+    # Second call with identical config hits cache (no new subprocess call)
+    ems.eval_single_ckpt(
+        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+        holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=False,
+    )
+    assert len(calls) == 1
+    # force=True bypasses cache
+    ems.eval_single_ckpt(
+        "tiny", out_full / "hf_final", eval_out, gpu_idx=-1, holdout_bin=None,
+        holdout_seqs=4, seq_len=16, tasks=ems.DEFAULT_TASKS, batch_size=8, force=True,
+    )
+    assert len(calls) == 2
 
     # Verify MuonNS5 backward compatibility when legacy checkpoint param_group lacks `use_bf16`
     cfg = _tiny_cfg(num_loops=1, num_experts=0, num_prelude_layers=0, num_coda_layers=0, num_hidden_layers=2)
@@ -470,7 +549,7 @@ def test_m1_main_cpu_kill_resume_and_legacy_muon(tmp_path, monkeypatch):
 
 
 def test_m1_cuda_fp16_scaler_overflow_and_recovery():
-    """Verify atomic dual-opt GradScaler skips BOTH optimizers on inf grad and recovers cleanly on the next step."""
+    """Verify atomic dual-opt GradScaler skips BOTH optimizers (weights & moments) on inf grad and recovers next step."""
     import pytest
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for fp16 GradScaler overflow test")
@@ -480,21 +559,36 @@ def test_m1_cuda_fp16_scaler_overflow_and_recovery():
     m_ov = SentinelForCausalLM(cfg).cuda()
     opt_m_ov, opt_a_ov = build_muon_adamw_optimizers(m_ov, lr_muon=1e-2, lr_adam=1e-2, muon_use_bf16=False)
     sc = torch.amp.GradScaler("cuda", init_scale=1024.0, enabled=True)
-    before = {k: v.detach().clone() for k, v in m_ov.state_dict().items()}
     x_ov = torch.randint(0, cfg.vocab_size, (2, 16), device="cuda")
 
-    # Step 1: inject inf ONLY into a Muon 2D weight grad -> BOTH optimizers must skip & scale must halve
+    # Warmup 1 clean step so Muon momentum_buffer and Adam exp_avg are populated before overflow test
+    opt_m_ov.zero_grad(set_to_none=True)
+    opt_a_ov.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cuda", dtype=torch.float16):
+        loss0 = m_ov(input_ids=x_ov, labels=x_ov, chunked_loss=True).loss
+    sc.scale(loss0).backward()
+    stepped0, _ = step_optimizers(m_ov, opt_m_ov, opt_a_ov, sc, 1.0, float(loss0.item()))
+    assert stepped0
+
+    before = {k: v.detach().clone() for k, v in m_ov.state_dict().items()}
+    muon_p0 = opt_m_ov.param_groups[0]["params"][0]
+    before_muon_mom = opt_m_ov.state[muon_p0]["momentum_buffer"].detach().clone()
+    before_adam_exp = opt_a_ov.state[m_ov.embed_tokens.weight]["exp_avg"].detach().clone()
+
+    # Step 1: inject inf ONLY into a Muon 2D weight grad -> BOTH optimizers must skip (weights + moments) & scale halves
     opt_m_ov.zero_grad(set_to_none=True)
     opt_a_ov.zero_grad(set_to_none=True)
     with torch.amp.autocast("cuda", dtype=torch.float16):
         loss1 = m_ov(input_ids=x_ov, labels=x_ov, chunked_loss=True).loss
     sc.scale(loss1).backward()
-    opt_m_ov.param_groups[0]["params"][0].grad.fill_(float("inf"))
+    muon_p0.grad.fill_(float("inf"))
     stepped1, gn1 = step_optimizers(m_ov, opt_m_ov, opt_a_ov, sc, 1.0, float(loss1.item()))
     assert not stepped1 and gn1 is None
     assert sc.get_scale() == 512.0
     for k, v in m_ov.state_dict().items():
         assert torch.equal(v, before[k]), f"Parameter {k} mutated despite overflow!"
+    assert torch.equal(opt_m_ov.state[muon_p0]["momentum_buffer"], before_muon_mom)
+    assert torch.equal(opt_a_ov.state[m_ov.embed_tokens.weight]["exp_avg"], before_adam_exp)
 
     # Step 2: clean backward -> GradScaler unscales cleanly and BOTH Muon & AdamW weights update!
     opt_m_ov.zero_grad(set_to_none=True)
@@ -504,8 +598,8 @@ def test_m1_cuda_fp16_scaler_overflow_and_recovery():
     sc.scale(loss2).backward()
     stepped2, gn2 = step_optimizers(m_ov, opt_m_ov, opt_a_ov, sc, 1.0, float(loss2.item()))
     assert stepped2 and gn2 is not None
-    assert not torch.equal(opt_m_ov.param_groups[0]["params"][0].detach(), before[next(
-        k for k, v in m_ov.named_parameters() if v is opt_m_ov.param_groups[0]["params"][0]
+    assert not torch.equal(muon_p0.detach(), before[next(
+        k for k, v in m_ov.named_parameters() if v is muon_p0
     )])
     assert not torch.equal(m_ov.embed_tokens.weight.detach(), before["embed_tokens.weight"])
 
