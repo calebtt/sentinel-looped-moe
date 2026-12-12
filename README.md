@@ -68,7 +68,7 @@ Benchmarked on **identical `4,096` FineWeb-10BT Shard-0 documents** (`max_length
 | **A100-SXM4-40GB** | eager `bf16` | `2,808.1 ± 13.9` docs/s | `1,862.7 ± 0.5` docs/s | **`1.51×`** | **`7.5×`** | `2,458` vs `3,552 MiB` (`-30.8%`) |
 | **A100-SXM4-40GB** | `torch.compile(dynamic=True)` `bf16` | **`7,182.5 ± 18.3`** docs/s | `2,028.0 ± 3.5` docs/s | **`3.54×`** | **`17.7×`** | `1,181` vs `2,033 MiB` (**`-41.9%`**) |
 
-*Comparison scope note:* Multi-axis [`princeton-nlp/QuRater-1.3B`](https://huggingface.co/princeton-nlp/QuRater-1.3B) (`1.28B` dense params — `37×` total / `66×` active params vs `Sentinel-34M`, outputting `Writing Style`, `Required Expertise`, `Facts and Trivia`, and `Educational Value`) was not included in the `14.87M`-doc full-corpus M0 screen due to compute cost; a matched `10,000`-doc FineWeb Shard-0 axis-correlation and same-GPU throughput comparison is queued next.
+*Comparison scope note:* Multi-axis [`princeton-nlp/QuRater-1.3B`](https://huggingface.co/princeton-nlp/QuRater-1.3B) (`1.28B` dense params — `37×` total / `66×` active params vs `Sentinel-34M`, outputting `Writing Style`, `Required Expertise`, `Facts and Trivia`, and `Educational Value`) was not included in the `14.87M`-doc full-corpus M0 screen due to compute cost; a matched `10,000`-doc FineWeb Shard-0 comparison (per-axis-pair rank correlation, top-30% overlap against both `Sentinel-34M` and `FineWeb-Edu 109M`, and same-GPU throughput) is queued next.
 
 *Active work:* Our Phase-2 `2×2` factorial (`Web` vs organic `STEM+Code+Web` mixture × dense `K=1` vs recurrent-depth `K=3` `2+8×3+2`, with format-confound controls) is currently running and will be published once all runs and controls complete.
 
