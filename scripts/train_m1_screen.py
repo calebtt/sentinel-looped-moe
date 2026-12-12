@@ -142,7 +142,7 @@ def build_sentinel_config(
     num_prelude: int | None = None,
     num_coda: int | None = None,
     max_loops: int = 8,
-    loop_clamp_idx: int | None = 3,
+    loop_clamp_idx: int | None = None,
     config_overrides: dict[str, Any] | None = None,
 ) -> SentinelConfig:
     """Build and validate a dense or looped SentinelConfig from a preset + CLI loop flags."""
@@ -154,7 +154,14 @@ def build_sentinel_config(
     eff_prelude = int(num_prelude) if num_prelude is not None else (2 if eff_num_loops > 1 else 0)
     eff_coda = int(num_coda) if num_coda is not None else (2 if eff_num_loops > 1 else 0)
     eff_max_loops = int(max_loops)
-    eff_clamp: int | None = None if (loop_clamp_idx is None or int(loop_clamp_idx) < 0) else int(loop_clamp_idx)
+    # Default clamp to num_loops-1 for looped training so test-time K > trained K reuses the last trained slot
+    # instead of reading untrained loop_emb/inject_logits/v_res_logits; keep 3 for K=1 M1 (6102a32) parity.
+    if loop_clamp_idx is None:
+        eff_clamp: int | None = (eff_num_loops - 1) if eff_num_loops > 1 else 3
+    elif int(loop_clamp_idx) < 0:
+        eff_clamp = None
+    else:
+        eff_clamp = int(loop_clamp_idx)
 
     cfg_kwargs: dict[str, Any] = dict(
         vocab_size=int(vocab_size),
@@ -184,10 +191,17 @@ def build_sentinel_config(
     final_pre = int(cfg_kwargs["num_prelude_layers"])
     final_coda = int(cfg_kwargs["num_coda_layers"])
     final_layers = int(cfg_kwargs["num_hidden_layers"])
+    final_experts = int(cfg_kwargs["num_experts"])
+    final_topk = int(cfg_kwargs["num_experts_per_tok"])
     final_clamp = cfg_kwargs["loop_clamp_idx"]
     if final_clamp is not None and int(final_clamp) < 0:
         final_clamp = None
         cfg_kwargs["loop_clamp_idx"] = None
+    if final_experts != 0 or final_topk != 0:
+        raise ValueError(
+            f"train_m1_screen.py supports dense/looped models only (num_experts=0, num_experts_per_tok=0); "
+            f"got num_experts={final_experts}, num_experts_per_tok={final_topk}"
+        )
     if final_loops < 1:
         raise ValueError(f"num_loops must be >= 1, got {final_loops}")
     if final_max_loops < 1:
@@ -204,9 +218,10 @@ def build_sentinel_config(
                 f"got total={final_layers}, prelude={final_pre}, core={n_core}, coda={final_coda}"
             )
     else:
-        if final_pre < 0 or final_coda < 0 or (final_pre + final_coda) > final_layers:
+        if final_pre != 0 or final_coda != 0:
             raise ValueError(
-                f"Invalid layer split for num_loops=1: total={final_layers}, prelude={final_pre}, coda={final_coda}"
+                f"Dense num_loops=1 ignores prelude/coda boundaries; got num_prelude_layers={final_pre}, "
+                f"num_coda_layers={final_coda} (must both be 0)"
             )
     return SentinelConfig(**cfg_kwargs)
 
@@ -265,7 +280,11 @@ def _block_active_matmul_params(blk: torch.nn.Module) -> int:
 
 
 def compute_model_flops_per_token(model: SentinelForCausalLM, seq_len: int) -> dict[str, int]:
-    """Compute exact training FLOPs/token (fwd+bwd) accounting for prelude + K*core + coda + lm_head + causal SDPA."""
+    """Estimate training FLOPs/token (fwd+bwd) for trained K: matmul (prelude + K*core + coda + lm_head) + causal SDPA.
+
+    Follows the standard transformer approximation (`6 * N_eff + 6 * L_eff * D * seq_len`); omits
+    elementwise ops (RMSNorm, RoPE, softmax, loop_emb additions) and reflects trained `config.num_loops` only.
+    """
     if model.is_looped:
         k = int(model.config.num_loops)
         n_pre = sum(_block_active_matmul_params(b) for b in model.prelude)
@@ -424,7 +443,7 @@ def eval_holdout_bpb(
             bs = end - start
             arr = np.asarray(holdout_mm[start * seq_len : end * seq_len], dtype=np.int64).reshape(bs, seq_len)
             x = torch.from_numpy(arr).to(device, non_blocking=True)
-            with torch.amp.autocast(device.type, enabled=False):
+            with torch.no_grad(), torch.amp.autocast(device.type, enabled=False):
                 out = raw_model(input_ids=x, labels=x, **fwd_kwargs)
             n_pred = bs * (seq_len - 1)
             total_nll += float(out.loss.item()) * n_pred
@@ -486,10 +505,15 @@ def validate_resume_meta(saved_meta: dict[str, Any], expected_meta: dict[str, An
                 mismatches.append(f"{k}: missing in checkpoint (expected {expected_meta[k]!r})")
             elif saved_meta[k] != expected_meta[k]:
                 mismatches.append(f"{k}: saved={saved_meta[k]!r} != requested={expected_meta[k]!r}")
-    if "init_weight_sha256" in saved_meta and "init_weight_sha256" in expected_meta:
-        if saved_meta["init_weight_sha256"] != expected_meta["init_weight_sha256"]:
+    if "init_weight_sha256" in expected_meta:
+        if "init_weight_sha256" in saved_meta:
+            if saved_meta["init_weight_sha256"] != expected_meta["init_weight_sha256"]:
+                mismatches.append(
+                    f"init_weight_sha256: saved={saved_meta['init_weight_sha256']!r} != requested={expected_meta['init_weight_sha256']!r}"
+                )
+        elif "num_loops" in saved_meta:
             mismatches.append(
-                f"init_weight_sha256: saved={saved_meta['init_weight_sha256']!r} != requested={expected_meta['init_weight_sha256']!r}"
+                f"init_weight_sha256: missing in checkpoint (expected {expected_meta['init_weight_sha256']!r})"
             )
     if mismatches:
         raise ValueError("Resume checkpoint metadata mismatch:\n  - " + "\n  - ".join(mismatches))
@@ -618,8 +642,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--loop-clamp-idx",
         type=int,
-        default=3,
-        help="Clamp loop_emb/inject/v_res index at this 0-based loop index (negative disables clamping)",
+        default=None,
+        help="Clamp loop_emb/inject/v_res index at this 0-based loop index (default: num_loops-1 when num_loops>1, else 3; negative disables clamping)",
     )
     ap.add_argument(
         "--override-config-json",

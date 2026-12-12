@@ -440,6 +440,7 @@ def eval_single_ckpt(
                 raw_loss, raw_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
                 val_loss, val_bpb = round(raw_loss, 5), round(raw_bpb, 5)
             row["trained_num_loops"] = trained_k
+            row["loop_clamp_idx"] = getattr(model.config, "loop_clamp_idx", None)
             row["loop_sweep"] = loop_sweep_out
         else:
             raw_loss, raw_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
@@ -461,6 +462,7 @@ def eval_single_ckpt(
                 max_loops = int(getattr(cfg, "max_loops", max(trained_k, 1)))
                 _validate_sweep_against_model(norm_sweep, trained_k > 1, max_loops, ckpt_dir)
                 row["trained_num_loops"] = trained_k
+                row["loop_clamp_idx"] = getattr(cfg, "loop_clamp_idx", None)
             for k in norm_sweep:
                 m_k = _run_lmeval_for_k(
                     name, ckpt_dir, arm_out, gpu_idx, tasks, batch_size, eval_sig, force, num_loops=k
@@ -502,16 +504,18 @@ def format_markdown(rows: list[dict[str, Any]]) -> str:
         all_ks = sorted({int(k) for r in sweep_rows for k in r["loop_sweep"].keys()})
         lines.append("")
         lines.append("### Loop Sweep (Holdout BPB)")
-        lines.append("| Arm | Trained K | " + " | ".join(f"K={k}" for k in all_ks) + " |")
-        lines.append("|---|---:|" + "|".join(["---:"] * len(all_ks)) + "|")
+        lines.append("| Arm | Trained K | Clamp Idx | " + " | ".join(f"K={k}" for k in all_ks) + " |")
+        lines.append("|---|---:|---:|" + "|".join(["---:"] * len(all_ks)) + "|")
         for r in sweep_rows:
             sw = r["loop_sweep"]
             tk = r.get("trained_num_loops", "-")
+            c_idx = r.get("loop_clamp_idx", "-")
+            c_str = "none" if c_idx is None else str(c_idx)
             vals = [
                 f"{sw[str(k)]['holdout_bpb']:.5f}" if str(k) in sw and "holdout_bpb" in sw[str(k)] else "-"
                 for k in all_ks
             ]
-            lines.append(f"| {r['arm']} | {tk} | " + " | ".join(vals) + " |")
+            lines.append(f"| {r['arm']} | {tk} | {c_str} | " + " | ".join(vals) + " |")
     return "\n".join(lines) + "\n"
 
 
