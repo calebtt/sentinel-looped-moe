@@ -649,6 +649,570 @@ def test_m1_cuda_fp16_scaler_overflow_and_recovery():
     assert not torch.equal(m_ov.embed_tokens.weight.detach(), before["embed_tokens.weight"])
 
 
+def test_m2_91m_looped_param_parity_and_flops():
+    """Verify 91m looped (2+8x3+2) matches dense 91m unique params within <0.01% and logs exact FLOPs/tok."""
+    import pytest
+    from scripts.train_m1_screen import (
+        build_sentinel_config,
+        compute_model_flops_per_token,
+        count_unique_params,
+        parse_config_overrides,
+    )
+
+    cfg_dense = build_sentinel_config("91m", seq_len=1024, num_loops=1)
+    cfg_looped = build_sentinel_config("91m", seq_len=1024, num_loops=3, num_prelude=2, num_coda=2)
+    cfg_looped_default = build_sentinel_config("91m", seq_len=1024, num_loops=3)
+    assert cfg_dense.loop_clamp_idx == 3  # M1 (6102a32) SentinelConfig default parity
+    assert cfg_looped_default.num_prelude_layers == 2
+    assert cfg_looped_default.num_coda_layers == 2
+    assert cfg_looped_default.max_loops == 8
+    assert cfg_looped_default.loop_clamp_idx == 2  # num_loops - 1 for fixed K=3
+    assert cfg_looped.loop_clamp_idx == 2
+
+    m_dense = SentinelForCausalLM(cfg_dense)
+    m_looped = SentinelForCausalLM(cfg_looped)
+    assert not m_dense.is_looped
+    assert m_looped.is_looped
+    assert len(m_looped.prelude) == 2 and len(m_looped.core) == 8 and len(m_looped.coda) == 2
+    assert sum(isinstance(mod, SentinelMoE) for mod in m_looped.modules()) == 0
+
+    n_dense = count_unique_params(m_dense)
+    n_looped = count_unique_params(m_looped)
+    # Exact extra params: loop_emb (8*640) + inject_norm (640) + inject_logits (8) = 5,768
+    assert n_looped - n_dense == (cfg_looped.max_loops * cfg_looped.hidden_size + cfg_looped.hidden_size + cfg_looped.max_loops)
+    rel_diff = abs(n_looped - n_dense) / float(n_dense)
+    assert rel_diff < 1e-4, f"Unique param parity exceeded 0.01%: {rel_diff:.6%}"
+
+    fl_dense = compute_model_flops_per_token(m_dense, seq_len=1024)
+    fl_looped = compute_model_flops_per_token(m_looped, seq_len=1024)
+    assert fl_dense["effective_layers"] == 12
+    assert fl_looped["effective_layers"] == 28
+    assert fl_dense["effective_params"] > 90_000_000  # includes tied lm_head matmul
+    assert 1.85 < (fl_looped["flops_per_token_matmul"] / fl_dense["flops_per_token_matmul"]) < 1.90
+    assert 1.85 < (fl_looped["flops_per_token"] / fl_dense["flops_per_token"]) < 1.95
+
+    # Invalid loop configs, dense nonzero splits, MoE overrides, and unknown config override keys fail loudly
+    with pytest.raises(ValueError, match="num_loops"):
+        build_sentinel_config("91m", seq_len=1024, num_loops=0)
+    with pytest.raises(ValueError, match="max_loops"):
+        build_sentinel_config("91m", seq_len=1024, num_loops=9, max_loops=8)
+    with pytest.raises(ValueError, match="prelude>=1"):
+        build_sentinel_config("91m", seq_len=1024, num_loops=3, num_prelude=0, num_coda=2)
+    with pytest.raises(ValueError, match="Dense num_loops=1"):
+        build_sentinel_config("91m", seq_len=1024, num_loops=1, num_prelude=2, num_coda=0)
+    with pytest.raises(ValueError, match="Dense num_loops=1"):
+        build_sentinel_config("91m", seq_len=1024, num_loops=1, num_prelude=0, num_coda=2)
+    with pytest.raises(ValueError, match="num_experts=0"):
+        build_sentinel_config("91m", seq_len=1024, num_loops=3, config_overrides={"num_experts": 8})
+    with pytest.raises(ValueError, match="loop_clamp_idx"):
+        build_sentinel_config("91m", seq_len=1024, num_loops=3, max_loops=8, loop_clamp_idx=8)
+    with pytest.raises(ValueError, match="Unknown SentinelConfig key"):
+        parse_config_overrides('{"not_a_real_key": 123}')
+
+
+def test_m2_loop_clamp_default_blocks_untrained_slots_at_k5():
+    """Verify default loop_clamp_idx=num_loops-1 (=2 for K=3) prevents K=4/5 sweeps from reading untrained slots >=3."""
+    from scripts.train_m1_screen import build_sentinel_config
+
+    torch.manual_seed(1234)
+    cfg = build_sentinel_config(
+        "tiny",
+        seq_len=32,
+        vocab_size=256,
+        num_loops=3,
+        num_prelude=1,
+        num_coda=1,
+        config_overrides={"num_hidden_layers": 4},
+    )
+    assert cfg.loop_clamp_idx == 2
+    model = SentinelForCausalLM(cfg).eval()
+    x = torch.randint(0, cfg.vocab_size, (2, 16))
+
+    with torch.no_grad():
+        logits_k4 = model(x, num_loops=4).logits.clone()
+        logits_k5_before = model(x, num_loops=5).logits.clone()
+        # Perturb all untrained loop slots (>= 3) aggressively
+        model.loop_emb.weight[3:].add_(10.0)
+        model.inject_logits[3:].add_(10.0)
+        for blk in list(model.prelude) + list(model.core) + list(model.coda):
+            if hasattr(blk.attn, "v_res_logits"):
+                blk.attn.v_res_logits[3:].add_(10.0)
+        logits_k5_after = model(x, num_loops=5).logits.clone()
+
+    assert torch.equal(logits_k5_before, logits_k5_after), "K=5 read untrained loop slots >= 3!"
+    assert not torch.allclose(logits_k4, logits_k5_before), "K=4 and K=5 should remain distinct depths"
+
+
+def test_m2_looped_muon_adamw_param_routing():
+    """Verify every looped parameter routes strictly to AdamW (loop_emb, inject_logits, inject_norm) vs Muon (2D hidden)."""
+    from scripts.train_m1_screen import build_sentinel_config
+
+    cfg = build_sentinel_config(
+        "tiny",
+        seq_len=64,
+        num_loops=3,
+        num_prelude=1,
+        num_coda=1,
+        max_loops=8,
+        loop_clamp_idx=3,
+        config_overrides={"num_hidden_layers": 4},
+    )
+    model = SentinelForCausalLM(cfg)
+    opt_muon, opt_adam = build_muon_adamw_optimizers(model, muon_use_bf16=False)
+
+    muon_ids = {id(p) for g in opt_muon.param_groups for p in g["params"]}
+    adam_decay_ids = {id(p) for g in opt_adam.param_groups if g["group_name"] == "decay" for p in g["params"]}
+    adam_nodecay_ids = {id(p) for g in opt_adam.param_groups if g["group_name"] == "nodecay" for p in g["params"]}
+
+    # Disjoint partition covering every unique trainable parameter
+    assert muon_ids.isdisjoint(adam_decay_ids)
+    assert muon_ids.isdisjoint(adam_nodecay_ids)
+    assert adam_decay_ids.isdisjoint(adam_nodecay_ids)
+
+    all_assigned = muon_ids | adam_decay_ids | adam_nodecay_ids
+    seen: set[int] = set()
+    for name, p in model.named_parameters():
+        if not p.requires_grad or id(p) in seen:
+            continue
+        seen.add(id(p))
+        assert id(p) in all_assigned, f"Parameter {name} missing from both optimizers"
+
+        if any(k in name for k in ("loop_emb", "inject_logits", "inject_norm", "v_res_logits", "head_gate")):
+            assert id(p) in adam_nodecay_ids, f"Looped/gate param {name} must route to AdamW nodecay"
+            assert id(p) not in muon_ids, f"Looped/gate param {name} must NEVER route to Muon"
+        elif "embed_tokens" in name or "lm_head" in name:
+            assert id(p) in adam_decay_ids, f"Embedding param {name} must route to AdamW decay"
+            assert id(p) not in muon_ids
+        elif p.ndim == 2:
+            assert id(p) in muon_ids, f"2D hidden matrix {name} ({tuple(p.shape)}) must route to Muon"
+        else:
+            assert id(p) in adam_nodecay_ids, f"1D/norm param {name} must route to AdamW nodecay"
+            assert id(p) not in muon_ids
+
+    # Explicit spot checks on the 3 dedicated looped parameters
+    assert id(model.loop_emb.weight) in adam_nodecay_ids
+    assert id(model.inject_logits) in adam_nodecay_ids
+    assert id(model.inject_norm.weight) in adam_nodecay_ids
+
+
+def test_m2_looped_cpu_train_save_resume_and_meta_validation(tmp_path, monkeypatch):
+    """End-to-end CPU looped (K=3) forward+backward+Muon step+save/resume parity and strict loop resume validation."""
+    import json
+    import numpy as np
+    import pytest
+    import scripts.train_m1_screen as tms
+
+    class _DummyTok:
+        eos_token_id = 0
+
+        def decode(self, ids, skip_special_tokens=True, clean_up_tokenization_spaces=False):
+            return " ".join(str(i) for i in ids if not (skip_special_tokens and i == 0))
+
+        def save_pretrained(self, out_dir):
+            (tms.Path(out_dir) / "tokenizer_config.json").write_text('{"eos_token_id": 0}')
+
+    monkeypatch.setattr(tms.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _DummyTok()))
+
+    for k in ("num_loops", "num_prelude_layers", "num_coda_layers", "max_loops", "loop_clamp_idx", "override_config_json"):
+        assert k in tms.RESUME_CONFIG_KEYS
+        assert k in tms.RESUME_STRICT_KEYS
+
+    train_bin = tmp_path / "train.bin"
+    val_bin = tmp_path / "val.bin"
+    np.random.default_rng(17).integers(1, 200, size=2048, dtype=np.uint16).tofile(train_bin)
+    np.random.default_rng(18).integers(1, 200, size=512, dtype=np.uint16).tofile(val_bin)
+
+    base_args = [
+        "--arm", "tiny_looped", "--train-bin", str(train_bin), "--val-bin", str(val_bin),
+        "--preset", "tiny", "--num-loops", "3", "--num-prelude", "1", "--num-coda", "1",
+        "--max-loops", "8",
+        "--override-config-json", '{"num_hidden_layers": 4}',
+        "--gpu", "-1", "--amp-dtype", "fp32", "--seed", "42",
+        "--seq-len", "16", "--global-batch-tokens", "64", "--micro-batch-size", "2",
+        "--total-tokens", "256", "--warmup-frac", "0.25", "--decay-frac", "0.25",
+        "--eval-interval", "2", "--val-seqs", "4", "--save-interval", "2", "--log-interval", "1",
+        "--max-temp", "0",
+    ]
+    prev_matmul = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    try:
+        out_full = tmp_path / "loop_full"
+        tms.main(base_args + ["--out-dir", str(out_full)])
+        train_meta = json.loads((out_full / "train_meta.json").read_text())
+        summary = json.loads((out_full / "summary.json").read_text())
+        for doc in (train_meta, summary):
+            assert doc["num_loops"] == 3
+            assert doc["num_prelude_layers"] == 1
+            assert doc["num_core_layers"] == 2
+            assert doc["num_coda_layers"] == 1
+            assert doc["loop_clamp_idx"] == 2
+            assert doc["effective_layers"] == 8  # 1 + 2*3 + 1
+            assert doc["unique_params"] == doc["params_total"] > 0
+            assert doc["flops_per_token"] == doc["flops_per_token_matmul"] + doc["flops_per_token_attn"]
+            assert len(doc["init_weight_sha256"]) == 64
+
+        # Simulated kill at step 2 + resume to step 4 -> bit-exact weights & optimizer states
+        out_kill = tmp_path / "loop_kill"
+        orig_save = tms.atomic_torch_save
+
+        def _stop_step2(payload, path):
+            orig_save(payload, path)
+            if payload["step"] == 2:
+                raise RuntimeError("simulated looped kill at step 2")
+
+        monkeypatch.setattr(tms, "atomic_torch_save", _stop_step2)
+        with pytest.raises(RuntimeError, match="simulated looped kill at step 2"):
+            tms.main(base_args + ["--out-dir", str(out_kill)])
+        monkeypatch.setattr(tms, "atomic_torch_save", orig_save)
+
+        # Resume with ONLY --num-loops changed (preserving --loop-clamp-idx=2 explicitly) must be rejected
+        bad_loops_args = list(base_args)
+        bad_loops_args[bad_loops_args.index("--num-loops") + 1] = "2"
+        with pytest.raises(ValueError, match="num_loops"):
+            tms.main(bad_loops_args + ["--loop-clamp-idx", "2", "--out-dir", str(out_kill), "--resume"])
+        # Resume with ONLY --loop-clamp-idx changed must also be rejected
+        with pytest.raises(ValueError, match="loop_clamp_idx"):
+            tms.main(base_args + ["--loop-clamp-idx", "3", "--out-dir", str(out_kill), "--resume"])
+
+        # Resume with matching args succeeds with bit-exact parity
+        tms.main(base_args + ["--out-dir", str(out_kill), "--resume"])
+        m_full = SentinelForCausalLM.from_pretrained(out_full / "hf_final")
+        m_kill = SentinelForCausalLM.from_pretrained(out_kill / "hf_final")
+        assert m_full.is_looped and m_kill.is_looped
+        sd_full, sd_kill = m_full.state_dict(), m_kill.state_dict()
+        assert set(sd_full.keys()) == set(sd_kill.keys())
+        for k in sd_full:
+            assert torch.equal(sd_full[k], sd_kill[k]), f"Looped resume weight mismatch on {k}"
+
+        # Unit validation of every loop key + missing init_weight_sha256 on new ckpt + legacy M1 resume
+        tms.validate_resume_meta(train_meta, dict(train_meta))
+        for bad_k, bad_v in [
+            ("num_loops", 1),
+            ("num_prelude_layers", 2),
+            ("num_coda_layers", 2),
+            ("max_loops", 6),
+            ("loop_clamp_idx", 3),
+            ("override_config_json", None),
+            ("init_weight_sha256", "0" * 64),
+        ]:
+            with pytest.raises(ValueError, match=bad_k):
+                tms.validate_resume_meta(dict(train_meta, **{bad_k: bad_v}), train_meta)
+        # New checkpoint (has num_loops) with deleted init_weight_sha256 must fail resume strictly
+        no_sha_new = dict(train_meta)
+        no_sha_new.pop("init_weight_sha256")
+        with pytest.raises(ValueError, match="init_weight_sha256"):
+            tms.validate_resume_meta(no_sha_new, train_meta)
+        # Legacy M1 checkpoint (missing loop keys & init_weight_sha256) cannot be resumed as num_loops=3...
+        legacy_meta = {k: v for k, v in train_meta.items() if k not in tms.LEGACY_RESUME_DEFAULTS and k != "init_weight_sha256"}
+        with pytest.raises(ValueError, match="num_loops"):
+            tms.validate_resume_meta(legacy_meta, train_meta)
+        # ...but DOES resume cleanly when requested with M1 dense defaults (LEGACY_RESUME_DEFAULTS)
+        dense_expected = dict(legacy_meta, **tms.LEGACY_RESUME_DEFAULTS, init_weight_sha256="a" * 64)
+        tms.validate_resume_meta(legacy_meta, dense_expected)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+
+def test_m2_eval_loop_sweep_k1_to_k5(tmp_path, monkeypatch):
+    """Verify test-time K=1..5 holdout BPB sweep and optional lm-eval sweep on a looped checkpoint."""
+    import json
+    import numpy as np
+    import pytest
+    import scripts.eval_m1_screen as ems
+    import scripts.train_m1_screen as tms
+
+    class _DummyTok:
+        eos_token_id = 0
+
+        def decode(self, ids, skip_special_tokens=True, clean_up_tokenization_spaces=False):
+            return " ".join(str(i) for i in ids if not (skip_special_tokens and i == 0))
+
+        def save_pretrained(self, out_dir):
+            (tms.Path(out_dir) / "tokenizer_config.json").write_text('{"eos_token_id": 0}')
+
+    monkeypatch.setattr(ems.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _DummyTok()))
+
+    torch.manual_seed(99)
+    cfg = tms.build_sentinel_config(
+        "tiny",
+        seq_len=32,
+        vocab_size=256,
+        num_loops=3,
+        num_prelude=1,
+        num_coda=1,
+        max_loops=8,
+        config_overrides={"num_hidden_layers": 4},
+    )
+    assert cfg.loop_clamp_idx == 2
+    model = SentinelForCausalLM(cfg)
+    ckpt_dir = tmp_path / "hf_looped"
+    tms.export_hf_checkpoint(model, _DummyTok(), ckpt_dir)
+
+    hold_bin = tmp_path / "holdout.bin"
+    np.random.default_rng(21).integers(1, 200, size=256, dtype=np.uint16).tofile(hold_bin)
+
+    # 1. Holdout-only K=1..5 sweep
+    eval_out = tmp_path / "eval_sweep"
+    res = ems.eval_single_ckpt(
+        name="looped_k3",
+        ckpt_dir=ckpt_dir,
+        out_dir=eval_out,
+        gpu_idx=-1,
+        holdout_bin=hold_bin,
+        holdout_seqs=4,
+        seq_len=32,
+        tasks="",
+        batch_size=8,
+        force=False,
+        loop_sweep=[1, 2, 3, 4, 5],
+    )
+    assert res["trained_num_loops"] == 3
+    assert res["loop_clamp_idx"] == 2
+    assert set(res["loop_sweep"].keys()) == {"1", "2", "3", "4", "5"}
+    losses = [res["loop_sweep"][str(k)]["holdout_loss"] for k in range(1, 6)]
+    bpbs = [res["loop_sweep"][str(k)]["holdout_bpb"] for k in range(1, 6)]
+    assert all(x > 0.0 for x in losses) and all(x > 0.0 for x in bpbs)
+    assert len(set(losses)) == 5, f"Expected 5 distinct holdout losses across K=1..5, got {losses}"
+    assert res["holdout_loss"] == res["loop_sweep"]["3"]["holdout_loss"]
+    assert res["holdout_bpb"] == res["loop_sweep"]["3"]["holdout_bpb"]
+    saved = json.loads((eval_out / "looped_k3" / "m1_eval_summary.json").read_text())
+    assert saved == res
+    md = ems.format_markdown([res])
+    assert "### Loop Sweep (Holdout BPB)" in md
+    assert "| Arm | Trained K | Clamp Idx | K=1 | K=2 | K=3 | K=4 | K=5 |" in md
+    assert "| looped_k3 | 3 | 2 |" in md
+
+    # 2. lm-eval sweep across K=[1, 3, 5] with mocked subprocess verifies distinct cache keys & bootstrap K overrides
+    calls: list[list[str]] = []
+
+    def _fake_subproc(cmd, env=None, check=True):
+        calls.append(cmd)
+        out_p = tms.Path(cmd[cmd.index("--output_path") + 1])
+        out_p.mkdir(parents=True, exist_ok=True)
+        (out_p / "results.json").write_text(json.dumps({"results": {"arc_easy": {"acc_norm,none": 0.42}}}))
+
+    monkeypatch.setattr(ems.subprocess, "run", _fake_subproc)
+    res_lm = ems.eval_single_ckpt(
+        name="looped_k3_lm",
+        ckpt_dir=ckpt_dir,
+        out_dir=eval_out,
+        gpu_idx=-1,
+        holdout_bin=hold_bin,
+        holdout_seqs=4,
+        seq_len=32,
+        tasks="arc_easy",
+        batch_size=8,
+        force=False,
+        loop_sweep=[1, 3, 5],
+        sweep_lmeval=True,
+    )
+    assert len(calls) == 3
+    bootstraps = [c[2] for c in calls]
+    assert all("allow_tf32 = False" in b for b in bootstraps)
+    assert any("m.config.num_loops = 1" in b for b in bootstraps)
+    assert any("m.config.num_loops = 3" in b for b in bootstraps)
+    assert any("m.config.num_loops = 5" in b for b in bootstraps)
+    # Compile & execute the generated bootstrap (with mocked runpy.run_module) to verify it patches
+    # AutoModelForCausalLM.from_pretrained cleanly without syntax errors and overrides config.num_loops post-load!
+    import runpy
+    import sys
+    from transformers import AutoModelForCausalLM
+    orig_auto_fp = AutoModelForCausalLM.from_pretrained
+    orig_run_module = runpy.run_module
+    orig_argv = list(sys.argv)
+    prev_m, prev_c = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+    loaded_models: list[torch.nn.Module] = []
+
+    def _mock_run_module(mod_name, run_name=None):
+        assert mod_name == "lm_eval"
+        loaded_models.append(AutoModelForCausalLM.from_pretrained(ckpt_dir, trust_remote_code=True))
+
+    try:
+        runpy.run_module = _mock_run_module
+        for b in bootstraps:
+            compile(b, "<lmeval_bootstrap>", "exec")
+        exec(compile(ems._build_lmeval_bootstrap(1), "<lmeval_bootstrap_k1>", "exec"), {})
+    finally:
+        AutoModelForCausalLM.from_pretrained = orig_auto_fp
+        runpy.run_module = orig_run_module
+        sys.argv = orig_argv
+        torch.backends.cuda.matmul.allow_tf32 = prev_m
+        torch.backends.cudnn.allow_tf32 = prev_c
+    assert len(loaded_models) == 1
+    assert loaded_models[0].is_looped and loaded_models[0].config.num_loops == 1
+    out_paths = [c[c.index("--output_path") + 1] for c in calls]
+    assert len(set(out_paths)) == 3
+    assert res_lm["metrics"]["arc_e"] == 42.0
+    assert all(res_lm["loop_sweep"][str(k)]["metrics"]["arc_e"] == 42.0 for k in (1, 3, 5))
+
+    # Cache hit on repeat call makes zero new subprocess calls
+    ems.eval_single_ckpt(
+        name="looped_k3_lm",
+        ckpt_dir=ckpt_dir,
+        out_dir=eval_out,
+        gpu_idx=-1,
+        holdout_bin=hold_bin,
+        holdout_seqs=4,
+        seq_len=32,
+        tasks="arc_easy",
+        batch_size=8,
+        force=False,
+        loop_sweep=[1, 3, 5],
+        sweep_lmeval=True,
+    )
+    assert len(calls) == 3
+
+    # Reject K > max_loops and reject K > 1 on a non-looped checkpoint
+    with pytest.raises(ValueError, match="max_loops"):
+        ems.eval_single_ckpt(
+            name="looped_bad_k", ckpt_dir=ckpt_dir, out_dir=eval_out, gpu_idx=-1,
+            holdout_bin=hold_bin, holdout_seqs=4, seq_len=32, tasks="", batch_size=8,
+            loop_sweep=[1, 9],
+        )
+    dense_cfg = tms.build_sentinel_config("tiny", seq_len=32, vocab_size=256, num_loops=1)
+    dense_dir = tmp_path / "hf_dense"
+    tms.export_hf_checkpoint(SentinelForCausalLM(dense_cfg), _DummyTok(), dense_dir)
+    with pytest.raises(ValueError, match="non-looped"):
+        ems.eval_single_ckpt(
+            name="dense_bad_sweep", ckpt_dir=dense_dir, out_dir=eval_out, gpu_idx=-1,
+            holdout_bin=hold_bin, holdout_seqs=4, seq_len=32, tasks="", batch_size=8,
+            loop_sweep=[1, 2],
+        )
+
+
+def test_m2_init_weight_sha256_m1_bit_identical_determinism(tmp_path, monkeypatch):
+    """Verify --num-loops 1 produces exact bit-identical init_weight_sha256 as M1 main (6102a32) for the same seed."""
+    import json
+    import numpy as np
+    import scripts.train_m1_screen as tms
+
+    # Reference M1 main (6102a32) exact SentinelConfig instantiation for tiny & 91m
+    for preset_name, seq_len in (("tiny", 16), ("91m", 1024)):
+        preset = tms.PRESETS[preset_name]
+        torch.manual_seed(42)
+        cfg_m1_ref = SentinelConfig(
+            vocab_size=50304,
+            hidden_size=preset["hidden_size"],
+            intermediate_size=preset["intermediate_size"],
+            num_hidden_layers=preset["num_hidden_layers"],
+            num_attention_heads=preset["num_attention_heads"],
+            num_key_value_heads=preset["num_key_value_heads"],
+            max_position_embeddings=seq_len,
+            tie_word_embeddings=True,
+            num_loops=1,
+            num_prelude_layers=0,
+            num_coda_layers=0,
+            num_experts=0,
+            num_experts_per_tok=0,
+            bos_token_id=0,
+            eos_token_id=0,
+            pad_token_id=0,
+        )
+        m_ref = SentinelForCausalLM(cfg_m1_ref)
+        ref_sha = tms.compute_model_weights_sha256(m_ref)
+
+        torch.manual_seed(42)
+        cfg_new = tms.build_sentinel_config(preset_name, seq_len=seq_len, eos_token_id=0, num_loops=1)
+        m_new = SentinelForCausalLM(cfg_new)
+        new_sha = tms.compute_model_weights_sha256(m_new)
+        assert new_sha == ref_sha, f"init_weight_sha256 drifted for {preset_name} num_loops=1"
+        for k, v in m_ref.state_dict().items():
+            assert torch.equal(v, m_new.state_dict()[k]), f"Init weight mismatch on {preset_name}.{k}"
+
+        torch.manual_seed(137)
+        m_other = SentinelForCausalLM(tms.build_sentinel_config(preset_name, seq_len=seq_len, eos_token_id=0, num_loops=1))
+        assert tms.compute_model_weights_sha256(m_other) != ref_sha
+
+    # End-to-end train_m1_screen.main() logs the exact same init_weight_sha256 in train_meta.json
+    class _DummyTok:
+        eos_token_id = 0
+
+        def decode(self, ids, skip_special_tokens=True, clean_up_tokenization_spaces=False):
+            return " ".join(str(i) for i in ids if not (skip_special_tokens and i == 0))
+
+        def save_pretrained(self, out_dir):
+            (tms.Path(out_dir) / "tokenizer_config.json").write_text('{"eos_token_id": 0}')
+
+    monkeypatch.setattr(tms.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _DummyTok()))
+    train_bin = tmp_path / "train.bin"
+    np.random.default_rng(5).integers(1, 200, size=512, dtype=np.uint16).tofile(train_bin)
+
+    torch.manual_seed(42)
+    expected_tiny_sha = tms.compute_model_weights_sha256(
+        SentinelForCausalLM(tms.build_sentinel_config("tiny", seq_len=16, eos_token_id=0, num_loops=1))
+    )
+    out_dir = tmp_path / "m1_compat_run"
+    prev_m, prev_c = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+    try:
+        tms.main([
+            "--arm", "m1_compat", "--train-bin", str(train_bin), "--out-dir", str(out_dir),
+            "--preset", "tiny", "--num-loops", "1", "--gpu", "-1", "--amp-dtype", "fp32",
+            "--seed", "42", "--seq-len", "16", "--global-batch-tokens", "64", "--micro-batch-size", "2",
+            "--total-tokens", "64", "--save-interval", "1", "--log-interval", "1", "--max-temp", "0",
+        ])
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_m
+        torch.backends.cudnn.allow_tf32 = prev_c
+
+    meta = json.loads((out_dir / "train_meta.json").read_text())
+    assert meta["init_weight_sha256"] == expected_tiny_sha
+
+    # Direct comparison against the actual git commit 6102a32:scripts/train_m1_screen.py for seed=42 and seed=137
+    import subprocess
+    repo_root = tms.REPO_ROOT
+    chk = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-e", "6102a32:scripts/train_m1_screen.py"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if chk.returncode == 0:
+        old_src = subprocess.check_output(
+            ["git", "-C", str(repo_root), "show", "6102a32:scripts/train_m1_screen.py"],
+            text=True,
+        )
+        old_ns: dict = {"__file__": str(repo_root / "scripts/train_m1_screen.py"), "__name__": "_m1_6102a32"}
+        exec(compile(old_src, "6102a32:scripts/train_m1_screen.py", "exec"), old_ns)
+        old_ns["AutoTokenizer"] = type(
+            "_OldAutoTok", (), {"from_pretrained": classmethod(lambda cls, *a, **kw: _DummyTok())}
+        )
+        captured_6102a32_shas: dict[int, str] = {}
+        orig_cls = old_ns["SentinelForCausalLM"]
+
+        class _StopAfterInit(RuntimeError):
+            pass
+
+        prev_m2, prev_c2 = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
+        try:
+            for seed in (42, 137):
+                def _make_interceptor(s: int):
+                    def _ctor(cfg):
+                        m = orig_cls(cfg)
+                        captured_6102a32_shas[s] = tms.compute_model_weights_sha256(m)
+                        raise _StopAfterInit()
+                    return _ctor
+
+                old_ns["SentinelForCausalLM"] = _make_interceptor(seed)
+                out_old = tmp_path / f"old_6102a32_s{seed}"
+                try:
+                    old_ns["main"]([
+                        "--arm", f"m1_s{seed}", "--train-bin", str(train_bin), "--out-dir", str(out_old),
+                        "--preset", "tiny", "--gpu", "-1", "--amp-dtype", "fp32",
+                        "--seed", str(seed), "--seq-len", "16", "--global-batch-tokens", "64", "--micro-batch-size", "2",
+                        "--total-tokens", "64", "--max-temp", "0",
+                    ])
+                except _StopAfterInit:
+                    pass
+                torch.manual_seed(seed)
+                m_new_s = SentinelForCausalLM(tms.build_sentinel_config("tiny", seq_len=16, eos_token_id=0, num_loops=1))
+                assert captured_6102a32_shas[seed] == tms.compute_model_weights_sha256(m_new_s)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_m2
+            torch.backends.cudnn.allow_tf32 = prev_c2
+        assert captured_6102a32_shas[42] != captured_6102a32_shas[137]
+
+
+
 
 
 
