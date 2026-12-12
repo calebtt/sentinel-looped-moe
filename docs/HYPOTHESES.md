@@ -18,7 +18,7 @@ grep "#curator" docs/HYPOTHESES.md             # multi-axis C1 curator results
 | Group | Tags |
 |---|---|
 | Architecture | `#looping`, `#moe`, `#embedding`, `#mtp`, `#aux-loss` |
-| Data & Curation | `#curator`, `#cascade`, `#data-hygiene`, `#splicing` |
+| Data & Curation | `#curator`, `#cascade`, `#data-hygiene`, `#splicing`, `#m1-screen`, `#eval` |
 | Scaling & Control | `#iso-flop`, `#iso-param`, `#scaling`, `#noise-floor` |
 
 ---
@@ -52,3 +52,17 @@ grep "#curator" docs/HYPOTHESES.md             # multi-axis C1 curator results
 | `CU-03` | Zero-shot OOD separation of High-IQ (`s1K + LIMO`) vs raw web (`pile-dedup`) across 800 unseen docs | ✅ | AUROC: `34M K=1 = 0.9840`, `34M K=3 = 0.9787`, `222M K=3 = 0.9786` vs `ModernBERT = 0.9638`; `222M` OOD `ρ = +0.9469` vs ModernBERT | All three Sentinel curators generalize out-of-distribution better than ModernBERT on high-IQ vs raw separation. | `#curator` |
 | `CU-04` | Two-stage All-Sentinel cascade (`34M K=1` at `460 docs/s` → `222M K=3` on top `35–50%` survivors) | ✅ | Top-35% Stage-1 retains **`96.0%`** of `222M` top-25% docs (`90%` ModernBERT); top-50% retains **`100.0%`** of both | Cuts scoring compute by >2× with zero recall loss at 50% keep fraction. | `#curator` `#cascade` |
 | `CU-05` | Raw `arXiv-Math` LaTeX preambles depress curator scores when unstripped | ✅ | Raw `arXiv-Math` scored `3.38` mean (`4% ≥ 5`) because `\documentclass` + macro headers filled the `3,200`-char window | Fixed by `strip_latex_preamble()` (jumps to `\begin{abstract}` or `\begin{document}` before truncation). Always enable for `.tex` corpora. | `#curator` `#data-hygiene` |
+
+---
+
+## M1 Controlled Curation Screen (`91.3M` Dense, `2.0B` Tokens) & Eval Diagnostics
+
+| ID | Hypothesis | Verdict | Numbers | Why, and when to revisit | Tags |
+|---|---|---|---|---|---|
+| `M1-01` | Multi-axis `Sentinel-34M` web filtering breaks the `FineWeb-Edu 109M` general-capability ceiling on `91.3M / 2.0B` (`10` matched top-30% runs on `FineWeb-10BT`) | ◐ | `Sentinel` matches `FineWeb-Edu` (`avg_core8` `40.6–41.1%` vs `41.2%`; `Clean8` `1.471–1.481` vs `1.487`), while ALL web filters plateau at `~41%` `core8` and chance `MMLU-Cloze` (`~26.5%`) | `Sentinel-34M` matches a `3.17×` larger BERT curator while exposing 5 orthogonal axes, but filtering web prose alone hits a ceiling. Revisit with non-web STEM+Code mixtures and larger token budgets. | `#curator` `#m1-screen` |
+| `M1-02` | `sentinel_knowledge` `pile_code` BPB gain vs `fineweb_edu` is real code learning, not a comment/prose artifact (2 paired seeds `s42`/`s137`) | ✅ | `pile_code` `Δ = -0.0336` BPB (`221/256` = **`86.3%`** win rate, `t = -16.30`, `p = 2.0e-41`); **`81.4%`** of gain on code identifiers/syntax/indent (`low-comment <5%` `-0.0469` vs `high ≥25%` `-0.0236`); trades off `LAMBADA -1.71pp` & `Margin6 -0.0033` | Shard-0 audit: `sentinel_knowledge` enriches C/C++ (`7.0×`), API/systems specs (`2.9×`), and technical docs while dropping K-12 (`2.1×` in `fineweb_edu`), Wikipedia (`2.6×`), and FanFiction (`4.3×`). Clean domain trade-off, not noise. | `#curator` `#m1-screen` |
+| `M1-03` | `Sentinel-34M` (`19.4M` active, 5 axes) outpaces `FineWeb-Edu 109M` (1 axis) on identical `4,096` FineWeb docs (`max_len=512`, `bs=256`) across 3 GPUs | ✅ | Eager: **`2.04×`** RTX 3060 `bf16` (`760` vs `373 docs/s`), **`2.16×`** V100 `fp16` (`1,601` vs `741`), **`1.51×`** A100 `bf16` (`2,808` vs `1,863`); compiled A100 (`dynamic=True`): **`3.54×`** docs/s (`7,183` vs `2,028`, **`17.7×`** axis-scores/s) at **`-41.9%`** VRAM | `6.47M` non-embed active params make `Sentinel-34M` kernel-launch-bound in A100 eager mode; `torch.compile` removes launch overhead (`+2.56×`) while `BERT 109M` is already compute-bound (`+1.09×`). | `#curator` `#m1-screen` |
+| `M1-04` | `BoolQ` is a reliable curation-screen benchmark at `91M / 2B` scale | ❌ | `fineweb_edu` flipped from `33.6%` predicted-yes (`49.3%` acc) at `s42` to `94.6%` predicted-yes (`62.9%` acc) at `s137` (`+13.6pp` swing from yes-bias collapse alone) | Degenerate yes-bias instability dominates binary accuracy at small scale. Excluded from `core7` and all future small-LM gates. | `#eval` `#noise-floor` `#m1-screen` |
+| `M1-05` | Composing `Sentinel` axes (`sentinel_kr_composite` = equal z-sum of `knowledge + reasoning`, single seed `s42`) recovers prose guards while keeping code gains | ◐ | `s42`: `avg_core8 41.11%` & `LAMBADA 29.17%` (matching `fineweb_edu` `41.11%` / `29.09%`) while keeping `pile_code -0.0293` BPB (`1.5527` vs `1.5820`) and `Clean8 1.4708` | Demonstrates flexible post-hoc axis composition without re-scoring corpora, but single-seed only. Revisit with multi-seed (`s137+`) replication before claiming a general win. | `#curator` `#m1-screen` |
+
+*Active work:* Phase-2 `2×2` factorial runs (`Web` vs organic `STEM+Code+Web` mixture × dense `K=1` vs recurrent-depth `K=3` `2+8×3+2`, with prompt-format confound controls) are currently underway and will be added once all cells and controls finish.

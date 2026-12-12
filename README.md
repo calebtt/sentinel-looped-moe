@@ -24,6 +24,50 @@
 | **Sentinel-Curator-222M-A70M-C1** | Stage-2 Data Curator | `222M` (`~70M`) | Val `ρ = +0.8989`, `MAE = 0.3721`, `Human-200 ρ = +0.5803`, High-IQ AUROC `0.9786`, OOD `ρ = +0.9469` vs ModernBERT | [`calebt9990/sentinel-curator-222m-a70m-c1`](https://huggingface.co/calebt9990/sentinel-curator-222m-a70m-c1) |
 | **Sentinel-Curator-34M-A19M-C1** | Fast Stage-1/2 Curator | `34.4M` (`19.2M`) | **`460 docs/s`** at `K=1` (`4.53×` ModernBERT on RTX 3060), High-IQ AUROC **`0.9840`**, `96–100%` Stage-1 recall | [`calebt9990/sentinel-curator-34m-a19m-c1`](https://huggingface.co/calebt9990/sentinel-curator-34m-a19m-c1) |
 
+### Released Datasets (Hugging Face)
+
+| Dataset | Contents | Size / Format | License | Hugging Face |
+|---|---|---:|---|---|
+| **Sentinel FineWeb-10BT Scores** | All `14,868,862` docs of `HuggingFaceFW/fineweb` `sample/10BT` scored on 5 `C1` axes (`reasoning_depth`, `knowledge_density`, `procedural_clarity`, `signal_to_noise`, `overall_iq`) by `Sentinel-Curator-34M-A19M-C1` (`K=1`), row-aligned scores-only | `471 MB` Parquet | ODC-By 1.0 | [`calebt9990/sentinel-fineweb10bt-scores`](https://huggingface.co/datasets/calebt9990/sentinel-fineweb10bt-scores) |
+
+---
+
+## Controlled M1 Curation Screen (`91.3M` Dense, `2.0B` Tokens, 10 Runs)
+
+To test multi-axis Sentinel curation end-to-end without circularity, we trained **10 matched `91.3M` dense `SentinelForCausalLM` runs** (`2.000B` tokens each, identical `FineWeb-10BT` shards `000..013`, strictly holding out shard `014`, matched global top-`30%` keep rate, 13-gram benchmark decontamination, Colab A100 `bf16` + `torch.compile` + IEEE `fp32` NS-5 Muon, `skipped_steps=0`, evaluated in exact IEEE `fp32`):
+
+| Arm | Seed | Holdout BPB ↓ | Clean8 Pile BPB ↓ | Pile-Code BPB ↓ | Pile-Wiki BPB ↓ | Deriv5 BPB ↓ | Margin6 ↑ | `avg_core8` ↑ | `LAMBADA` ↑ | `BoolQ` Pred-Yes% |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `random` | 42 | 1.09093 | 1.52791 | 1.6529 | 1.2050 | 1.7635 | +0.02323 | 40.22% | 29.36% | 53.2% |
+| `dclm` | 42 | 1.10443 | 1.48258 | 1.5826 | 1.2058 | 1.6595 | +0.02607 | 40.81% | 30.80% | 93.1% |
+| `fineweb_edu` | 42 | 1.11352 | 1.48183 | 1.5820 | 1.1852 | 1.6501 | +0.02606 | 41.11% | 29.09% | **33.6%** |
+| `fineweb_edu` | 137 | 1.11258 | 1.49287 | 1.5940 | 1.2022 | 1.6475 | +0.02796 | 41.31% | 29.42% | **94.6%** |
+| `sentinel_overall` | 42 | 1.10944 | 1.47734 | 1.5842 | 1.1859 | 1.6700 | +0.02520 | 41.09% | 29.59% | 89.2% |
+| `sentinel_reasoning` | 42 | 1.10901 | 1.47283 | 1.5688 | 1.2080 | 1.6455 | +0.02695 | 41.27% | 30.39% | 89.6% |
+| `sentinel_reasoning` | 137 | 1.10809 | 1.48977 | 1.5846 | 1.2123 | 1.6617 | +0.02508 | 40.26% | 29.69% | 84.4% |
+| `sentinel_knowledge` | 42 | 1.11199 | 1.46235 | **1.5468** | 1.1924 | 1.6304 | +0.02400 | 40.42% | 27.11% | 87.5% |
+| `sentinel_knowledge` | 137 | 1.11158 | 1.48254 | **1.5619** | 1.2049 | 1.6603 | +0.02335 | 40.74% | 27.98% | 81.9% |
+| `sentinel_kr_composite` | 42 | 1.11009 | 1.47077 | **1.5527** | 1.1994 | 1.6416 | +0.02469 | 41.11% | 29.17% | 87.6% |
+
+**Honest M1 verdict:**
+- **Web-filtering ceiling:** `Sentinel-34M` (`19.4M` active params, 5 axes) matches `FineWeb-Edu 109M` (1 axis) on general capability (`avg_core8` `40.6–41.1%` vs `41.2%` 2-seed mean), and **every web-only filter plateaus around `~41%` `avg_core8` and chance on `MMLU-Cloze` (`~26.5%`)**. Web filtering alone does not break the small-LM reasoning ceiling.
+- **Replicated technical-code specialization (`sentinel_knowledge`):** Across paired seeds `42` and `137`, `sentinel_knowledge` beats `fineweb_edu` by **`-0.0336` BPB** on `pile_code` (`221/256` = **`86.3%`** sequence win rate, paired `t = -16.30`, `p = 2.0e-41`) and `-0.0149` `Clean8`. A per-document and per-token autopsy confirmed **`81.4%`** of the gain is on actual code tokens/syntax/indentation (not comments; low-comment `<5%` code gained `-0.0469` vs `-0.0236` for high-comment `>=25%`), driven by a Shard-0 token-weighted **`7.0×` C/C++** and `2.9×` API/systems enrichment vs `FineWeb-Edu`'s **`2.1×` K-12** / `2.6×` Wikipedia / `4.3×` FanFiction prose enrichment — trading off **`-1.71pp` LAMBADA** (`27.55%` vs `29.26%`) and `-0.0033` `Margin6`.
+- **Axis composition (`sentinel_kr_composite`, single seed `s42` only):** An equal z-sum of `knowledge + reasoning` recovered `fineweb_edu`'s `41.11%` `avg_core8` and `29.17%` `LAMBADA` while keeping `-0.0293` `pile_code` BPB at `s42`. Treat as directional until multi-seed replicated.
+- **`BoolQ` yes-rate collapse:** On `91M / 2B`, `BoolQ` is uninformative noise — `fineweb_edu` flipped from `33.6%` predicted-yes (`49.3%` acc) at `s42` to `94.6%` predicted-yes (`62.9%` acc) at `s137`. Exclude `BoolQ` from small-LM curation gates.
+
+### Same-GPU `2×2` Classifier Throughput (`Sentinel-34M` vs `FineWeb-Edu 109M`)
+
+Benchmarked on **identical `4,096` FineWeb-10BT Shard-0 documents** (`max_length=512`, `bs=256`, bit-identical input digest across all 3 GPUs, all outputs verified finite). `Sentinel-34M` (`34.6M` total / `19.4M` active / `6.47M` non-embed active) emits **5 axes** per pass vs **1 axis** for `FineWeb-Edu 109M` (`109.5M` dense):
+
+| GPU | Mode & Precision | Sentinel-34M (5 axes) | FineWeb-Edu 109M (1 axis) | Docs/s Speedup | Axis-Scores/s Speedup | Peak VRAM (Sentinel vs FW-Edu) |
+|---|---|---:|---:|---:|---:|---:|
+| **RTX 3060 12GB** | eager `bf16` | `760.4 ± 5.9` docs/s | `372.6 ± 5.3` docs/s | **`2.04×`** | **`10.2×`** | `2,459` vs `3,553 MiB` (`-30.8%`) |
+| **V100-SXM2-16GB** | eager `fp16` | `1,601.3 ± 21.5` docs/s | `740.5 ± 3.4` docs/s | **`2.16×`** | **`10.8×`** | `2,212` vs `3,553 MiB` (`-37.7%`) |
+| **A100-SXM4-40GB** | eager `bf16` | `2,808.1 ± 13.9` docs/s | `1,862.7 ± 0.5` docs/s | **`1.51×`** | **`7.5×`** | `2,458` vs `3,552 MiB` (`-30.8%`) |
+| **A100-SXM4-40GB** | `torch.compile(dynamic=True)` `bf16` | **`7,182.5 ± 18.3`** docs/s | `2,028.0 ± 3.5` docs/s | **`3.54×`** | **`17.7×`** | `1,181` vs `2,033 MiB` (**`-41.9%`**) |
+
+*Active work:* Our Phase-2 `2×2` factorial (`Web` vs organic `STEM+Code+Web` mixture × dense `K=1` vs recurrent-depth `K=3` `2+8×3+2`, with format-confound controls) is currently running and will be published once all runs and controls complete.
+
 ---
 
 ## Architecture Overview
@@ -60,6 +104,8 @@ Full ledger with numbers, reasons, and *"revisit when"* conditions: [`docs/HYPOT
 - **Finer `64×128` top-6 MoE at `d=256`:** Regressed Macro BPB by `+0.009` vs `32×256` top-3.
 - **Variable-depth `K ~ U{2,3,4}` at `34M` scale:** Stabilized `K=6` drift `6.5×`, but still peaked at `K=3` and did not unlock test-time scaling gains at small scale.
 - **Dropping `x0` loop injection, hashed bigram embeddings, small-scale MTP, and synthetic math-code splicing:** All regressed or failed to beat controls on unbiased holdout BPB.
+- **Web-only filtering to break the `91M / 2B` reasoning ceiling:** Every top-30% web filter (`FineWeb-Edu`, `DCLM`, and all 5 Sentinel axes) plateaued near `~41%` `avg_core8` and chance `MMLU-Cloze`.
+- **Gating small-LM curation on `BoolQ`:** Yes-rate collapse (`33.6% → 94.6%` across paired seeds of `fineweb_edu`) produces `>13pp` noise swings unrelated to comprehension.
 
 ---
 
@@ -137,12 +183,14 @@ sentinel-looped-moe/
 │   ├── modeling_sentinel.py        # SentinelForCausalLM, SentinelCuratorModel, strip_latex_preamble
 │   └── muon.py                     # Batched 2D/3D Muon NS-5 + AdamW hybrid optimizer (bf16/fp32 safe)
 ├── scripts/
-│   └── score_corpus.py             # 1-stage / 2-stage cascade corpus curation CLI
+│   ├── score_corpus.py             # 1-stage / 2-stage cascade corpus curation CLI
+│   ├── train_m1_screen.py          # Controlled M1/Phase-2 dense & looped (2+8xK+2) trainer
+│   └── eval_m1_screen.py           # Exact IEEE fp32 holdout BPB, lm-eval & K-sweep evaluator
 ├── docs/
 │   ├── HYPOTHESES.md               # Grep-able hypothesis ledger (verdict, numbers, why, revisit-when)
 │   └── RESEARCH_LOG.md             # Full ablation tables, negative results, curator & OOD audits
 ├── tests/
-│   └── test_smoke.py               # Architecture, MoE, Muon, and curator smoke tests
+│   └── test_smoke.py               # Architecture, MoE, Muon, M1/looped trainer & eval smoke tests
 ├── pyproject.toml
 └── LICENSE                         # Apache-2.0
 ```
