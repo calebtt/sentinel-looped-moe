@@ -20,14 +20,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 # Force PCI_BUS_ID unconditionally before importing torch so parent and child processes agree on GPU order
 os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
 import numpy as np
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -119,6 +119,21 @@ def checkpoint_content_digest(ckpt_dir: Path) -> str:
     return h.hexdigest()[:24]
 
 
+def normalize_loop_sweep(loop_sweep: Sequence[int] | None) -> list[int] | None:
+    """Validate and deduplicate optional test-time loop counts K (sorted ascending)."""
+    if loop_sweep is None:
+        return None
+    vals: list[int] = []
+    for k in loop_sweep:
+        ki = int(k)
+        if ki < 1:
+            raise ValueError(f"--loop-sweep values must be >= 1, got {ki}")
+        vals.append(ki)
+    if not vals:
+        return None
+    return sorted(set(vals))
+
+
 def _eval_config_sig(
     ckpt_dir: Path,
     holdout_bin: Path | None,
@@ -127,10 +142,12 @@ def _eval_config_sig(
     tasks: str,
     batch_size: int,
     seed: int = 1234,
+    loop_sweep: Sequence[int] | None = None,
+    sweep_lmeval: bool = False,
 ) -> dict[str, Any]:
     if holdout_bin is not None and not holdout_bin.exists():
         raise FileNotFoundError(f"Holdout bin not found: {holdout_bin}")
-    return {
+    sig: dict[str, Any] = {
         "ckpt": str(ckpt_dir.resolve()),
         "ckpt_digest": checkpoint_content_digest(ckpt_dir),
         "holdout_bin": str(holdout_bin.resolve()) if holdout_bin is not None else None,
@@ -143,21 +160,26 @@ def _eval_config_sig(
         "lm_eval_version": get_lmeval_version(),
         "allow_tf32": False,
     }
+    norm_sweep = normalize_loop_sweep(loop_sweep)
+    if norm_sweep is not None:
+        sig["loop_sweep"] = norm_sweep
+        sig["sweep_lmeval"] = bool(sweep_lmeval)
+    return sig
 
 
-def lmeval_cache_key(eval_sig: dict[str, Any]) -> str:
-    """Hash checkpoint content digest + task list + batch size + seed + lm_eval version + TF32 setting."""
-    payload = json.dumps(
-        {
-            "ckpt_digest": eval_sig["ckpt_digest"],
-            "tasks": eval_sig["tasks"],
-            "batch_size": eval_sig["batch_size"],
-            "seed": eval_sig["seed"],
-            "lm_eval_version": eval_sig["lm_eval_version"],
-            "allow_tf32": eval_sig["allow_tf32"],
-        },
-        sort_keys=True,
-    )
+def lmeval_cache_key(eval_sig: dict[str, Any], num_loops: int | None = None) -> str:
+    """Hash checkpoint content digest + task list + batch size + seed + lm_eval version + TF32 (+ optional K)."""
+    data: dict[str, Any] = {
+        "ckpt_digest": eval_sig["ckpt_digest"],
+        "tasks": eval_sig["tasks"],
+        "batch_size": eval_sig["batch_size"],
+        "seed": eval_sig["seed"],
+        "lm_eval_version": eval_sig["lm_eval_version"],
+        "allow_tf32": eval_sig["allow_tf32"],
+    }
+    if num_loops is not None:
+        data["num_loops"] = int(num_loops)
+    payload = json.dumps(data, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -173,6 +195,31 @@ def build_lmeval_env(gpu_idx: int, base_env: dict[str, str] | None = None) -> di
     return env
 
 
+def _build_lmeval_bootstrap(num_loops: int | None = None) -> str:
+    """Return python -c bootstrap script enforcing IEEE fp32 and optional post-load test-time num_loops."""
+    if num_loops is None:
+        return LMEVAL_IEEE_FP32_BOOTSTRAP
+    k = int(num_loops)
+    if k < 1:
+        raise ValueError(f"num_loops must be >= 1, got {k}")
+    return (
+        "import runpy, sys, torch\n"
+        "from transformers import AutoModelForCausalLM\n"
+        "torch.backends.cuda.matmul.allow_tf32 = False\n"
+        "torch.backends.cudnn.allow_tf32 = False\n"
+        "_orig_fp = AutoModelForCausalLM.from_pretrained.__func__\n"
+        "def _patched_fp(cls, *a, **kw):\n"
+        "    m = _orig_fp(cls, *a, **kw)\n"
+        f"    assert {k} == 1 or getattr(m, 'is_looped', False), 'num_loops>1 requires a looped checkpoint'\n"
+        f"    assert {k} <= int(getattr(m.config, 'max_loops', 1)), 'num_loops exceeds model max_loops'\n"
+        f"    m.config.num_loops = {k}\n"
+        "    return m\n"
+        "AutoModelForCausalLM.from_pretrained = classmethod(_patched_fp)\n"
+        "sys.argv = ['lm_eval'] + sys.argv[1:]\n"
+        "runpy.run_module('lm_eval', run_name='__main__')\n"
+    )
+
+
 def build_lmeval_cmd(
     ckpt_dir: Path,
     tasks: str,
@@ -180,6 +227,7 @@ def build_lmeval_cmd(
     seed: int,
     use_cuda: bool,
     lm_out: Path,
+    num_loops: int | None = None,
 ) -> list[str]:
     ckpt_str = str(ckpt_dir)
     if "," in ckpt_str:
@@ -187,7 +235,7 @@ def build_lmeval_cmd(
     return [
         sys.executable,
         "-c",
-        LMEVAL_IEEE_FP32_BOOTSTRAP,
+        _build_lmeval_bootstrap(num_loops),
         "--model",
         "hf",
         "--model_args",
@@ -220,64 +268,36 @@ def validate_arm_name(name: str) -> None:
         raise ValueError(f"Invalid arm name {name!r}: must be a simple directory-safe identifier")
 
 
-def eval_single_ckpt(
+def _validate_sweep_against_model(
+    norm_sweep: list[int],
+    is_looped: bool,
+    max_loops: int,
+    ckpt_dir: Path,
+) -> None:
+    for k in norm_sweep:
+        if not is_looped and k != 1:
+            raise ValueError(
+                f"--loop-sweep requested K={k} on non-looped checkpoint {ckpt_dir} (is_looped=False)"
+            )
+        if is_looped and k > max_loops:
+            raise ValueError(
+                f"--loop-sweep requested K={k} exceeding checkpoint max_loops={max_loops} ({ckpt_dir})"
+            )
+
+
+def _run_lmeval_for_k(
     name: str,
     ckpt_dir: Path,
-    out_dir: Path,
+    arm_out: Path,
     gpu_idx: int,
-    holdout_bin: Path | None,
-    holdout_seqs: int,
-    seq_len: int,
     tasks: str,
     batch_size: int,
-    force: bool = False,
+    eval_sig: dict[str, Any],
+    force: bool,
+    num_loops: int | None = None,
 ) -> dict[str, Any]:
-    validate_arm_name(name)
-    arm_out = out_dir / name
-    arm_out.mkdir(parents=True, exist_ok=True)
-    eval_sig = _eval_config_sig(ckpt_dir, holdout_bin, holdout_seqs, seq_len, tasks, batch_size)
-    res_json = arm_out / "m1_eval_summary.json"
-    if not force and res_json.exists():
-        cached = json.loads(res_json.read_text())
-        if cached.get("eval_config") == eval_sig:
-            print(f"[skip] already evaluated {name} with matching config ({res_json})", flush=True)
-            return cached
-        print(f"[re-eval] checkpoint or eval config changed for {name}; recomputing...", flush=True)
+    lm_out = arm_out / f"lmeval_{lmeval_cache_key(eval_sig, num_loops=num_loops)}"
 
-    row: dict[str, Any] = {"arm": name, "ckpt": str(ckpt_dir), "eval_config": eval_sig}
-
-    # 1. Exact IEEE fp32 holdout BPB (eval_holdout_bpb disables and restores TF32 flags in try/finally)
-    if holdout_bin is not None:
-        use_cuda = torch.cuda.is_available() and gpu_idx >= 0
-        device = torch.device(f"cuda:{gpu_idx}" if use_cuda else "cpu")
-        if use_cuda:
-            torch.cuda.set_device(device)
-        tok = AutoTokenizer.from_pretrained(ckpt_dir, trust_remote_code=True)
-        if hasattr(tok, "__len__") and len(tok) > 65536:
-            raise ValueError(f"Tokenizer vocab length ({len(tok)}) exceeds uint16 holdout bin capacity (65536)")
-        # Cast explicitly via .to(dtype=torch.float32) for transformers 4.45+ and 5.x compatibility
-        model = AutoModelForCausalLM.from_pretrained(ckpt_dir, trust_remote_code=True).to(
-            device=device, dtype=torch.float32
-        )
-        max_pos = getattr(model.config, "max_position_embeddings", None)
-        if max_pos is not None and seq_len > int(max_pos):
-            raise ValueError(f"Requested seq_len={seq_len} exceeds model max_position_embeddings={max_pos}")
-        mm = np.memmap(holdout_bin, dtype=np.uint16, mode="r")
-        eff_seqs = min(holdout_seqs, len(mm) // seq_len)
-        if eff_seqs <= 0:
-            raise ValueError(f"Holdout bin {holdout_bin} has only {len(mm):,} tokens (< seq_len={seq_len})")
-        total_bytes = compute_holdout_bytes(mm, tok, eff_seqs, seq_len)
-        val_loss, val_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
-        row["holdout_loss"] = round(val_loss, 5)
-        row["holdout_bpb"] = round(val_bpb, 5)
-        row["holdout_eff_seqs"] = int(eff_seqs)
-        row["holdout_total_bytes"] = int(total_bytes)
-        del model
-        if use_cuda:
-            torch.cuda.empty_cache()
-
-    # 2. Exact IEEE fp32 lm-eval suite keyed by checkpoint content digest + task set + batch size
-    lm_out = arm_out / f"lmeval_{lmeval_cache_key(eval_sig)}"
     def _find_results_jsons(root: Path) -> list[Path]:
         if not root.exists():
             return []
@@ -292,8 +312,14 @@ def eval_single_ckpt(
             shutil.rmtree(lm_out, ignore_errors=True)
         env = build_lmeval_env(gpu_idx)
         use_cuda = torch.cuda.is_available() and gpu_idx >= 0
-        cmd = build_lmeval_cmd(ckpt_dir, tasks, batch_size, eval_sig["seed"], use_cuda, lm_out)
-        print(f"[lm_eval] {name}: running {tasks} on GPU{gpu_idx} (IEEE fp32, allow_tf32=False)...", flush=True)
+        cmd = build_lmeval_cmd(
+            ckpt_dir, tasks, batch_size, eval_sig["seed"], use_cuda, lm_out, num_loops=num_loops
+        )
+        k_tag = f" K={num_loops}" if num_loops is not None else ""
+        print(
+            f"[lm_eval] {name}{k_tag}: running {tasks} on GPU{gpu_idx} (IEEE fp32, allow_tf32=False)...",
+            flush=True,
+        )
         subprocess.run(cmd, env=env, check=True)
         jsons = _find_results_jsons(lm_out)
     if not jsons:
@@ -325,7 +351,136 @@ def eval_single_ckpt(
             f"All 9 core tasks were requested for {name}, but lm_eval output ({latest_json}) "
             f"was missing metrics for: {missing}"
         )
-    row["metrics"] = metrics
+    return metrics
+
+
+def eval_single_ckpt(
+    name: str,
+    ckpt_dir: Path,
+    out_dir: Path,
+    gpu_idx: int,
+    holdout_bin: Path | None,
+    holdout_seqs: int,
+    seq_len: int,
+    tasks: str,
+    batch_size: int,
+    force: bool = False,
+    loop_sweep: Sequence[int] | None = None,
+    sweep_lmeval: bool = False,
+) -> dict[str, Any]:
+    validate_arm_name(name)
+    norm_sweep = normalize_loop_sweep(loop_sweep)
+    if norm_sweep is not None and holdout_bin is None and not (sweep_lmeval and tasks.strip()):
+        raise ValueError("--loop-sweep requires --holdout-bin and/or --sweep-lmeval with non-empty --tasks")
+    arm_out = out_dir / name
+    arm_out.mkdir(parents=True, exist_ok=True)
+    eval_sig = _eval_config_sig(
+        ckpt_dir,
+        holdout_bin,
+        holdout_seqs,
+        seq_len,
+        tasks,
+        batch_size,
+        loop_sweep=norm_sweep,
+        sweep_lmeval=sweep_lmeval,
+    )
+    res_json = arm_out / "m1_eval_summary.json"
+    if not force and res_json.exists():
+        cached = json.loads(res_json.read_text())
+        if cached.get("eval_config") == eval_sig:
+            print(f"[skip] already evaluated {name} with matching config ({res_json})", flush=True)
+            return cached
+        print(f"[re-eval] checkpoint or eval config changed for {name}; recomputing...", flush=True)
+
+    row: dict[str, Any] = {"arm": name, "ckpt": str(ckpt_dir), "eval_config": eval_sig}
+    trained_k: int | None = None
+    loop_sweep_out: dict[str, dict[str, Any]] = {}
+
+    # 1. Exact IEEE fp32 holdout BPB (eval_holdout_bpb disables and restores TF32 flags in try/finally)
+    if holdout_bin is not None:
+        use_cuda = torch.cuda.is_available() and gpu_idx >= 0
+        device = torch.device(f"cuda:{gpu_idx}" if use_cuda else "cpu")
+        if use_cuda:
+            torch.cuda.set_device(device)
+        tok = AutoTokenizer.from_pretrained(ckpt_dir, trust_remote_code=True)
+        if hasattr(tok, "__len__") and len(tok) > 65536:
+            raise ValueError(f"Tokenizer vocab length ({len(tok)}) exceeds uint16 holdout bin capacity (65536)")
+        # Cast explicitly via .to(dtype=torch.float32) for transformers 4.45+ and 5.x compatibility
+        model = AutoModelForCausalLM.from_pretrained(ckpt_dir, trust_remote_code=True).to(
+            device=device, dtype=torch.float32
+        )
+        max_pos = getattr(model.config, "max_position_embeddings", None)
+        if max_pos is not None and seq_len > int(max_pos):
+            raise ValueError(f"Requested seq_len={seq_len} exceeds model max_position_embeddings={max_pos}")
+        mm = np.memmap(holdout_bin, dtype=np.uint16, mode="r")
+        eff_seqs = min(holdout_seqs, len(mm) // seq_len)
+        if eff_seqs <= 0:
+            raise ValueError(f"Holdout bin {holdout_bin} has only {len(mm):,} tokens (< seq_len={seq_len})")
+        total_bytes = compute_holdout_bytes(mm, tok, eff_seqs, seq_len)
+        trained_k = int(getattr(model.config, "num_loops", 1))
+        if norm_sweep is not None:
+            is_looped = bool(getattr(model, "is_looped", trained_k > 1))
+            max_loops = int(getattr(model.config, "max_loops", max(trained_k, 1)))
+            _validate_sweep_against_model(norm_sweep, is_looped, max_loops, ckpt_dir)
+            for k in norm_sweep:
+                loss_k, bpb_k = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device, num_loops=k)
+                loop_sweep_out[str(k)] = {
+                    "num_loops": k,
+                    "holdout_loss": round(loss_k, 5),
+                    "holdout_bpb": round(bpb_k, 5),
+                }
+                print(
+                    f"[holdout {name} K={k}] loss={loss_k:.4f} | bpb={bpb_k:.5f}",
+                    flush=True,
+                )
+            if str(trained_k) in loop_sweep_out:
+                val_loss = loop_sweep_out[str(trained_k)]["holdout_loss"]
+                val_bpb = loop_sweep_out[str(trained_k)]["holdout_bpb"]
+            else:
+                raw_loss, raw_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
+                val_loss, val_bpb = round(raw_loss, 5), round(raw_bpb, 5)
+            row["trained_num_loops"] = trained_k
+            row["loop_sweep"] = loop_sweep_out
+        else:
+            raw_loss, raw_bpb = eval_holdout_bpb(model, mm, eff_seqs, seq_len, total_bytes, device)
+            val_loss, val_bpb = round(raw_loss, 5), round(raw_bpb, 5)
+        row["holdout_loss"] = val_loss
+        row["holdout_bpb"] = val_bpb
+        row["holdout_eff_seqs"] = int(eff_seqs)
+        row["holdout_total_bytes"] = int(total_bytes)
+        del model
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+    # 2. Exact IEEE fp32 lm-eval suite keyed by checkpoint content digest + task set + batch size (+ K)
+    if tasks.strip():
+        if norm_sweep is not None and sweep_lmeval:
+            if trained_k is None:
+                cfg = AutoConfig.from_pretrained(ckpt_dir, trust_remote_code=True)
+                trained_k = int(getattr(cfg, "num_loops", 1))
+                max_loops = int(getattr(cfg, "max_loops", max(trained_k, 1)))
+                _validate_sweep_against_model(norm_sweep, trained_k > 1, max_loops, ckpt_dir)
+                row["trained_num_loops"] = trained_k
+            for k in norm_sweep:
+                m_k = _run_lmeval_for_k(
+                    name, ckpt_dir, arm_out, gpu_idx, tasks, batch_size, eval_sig, force, num_loops=k
+                )
+                entry = loop_sweep_out.setdefault(str(k), {"num_loops": k})
+                entry["metrics"] = m_k
+            row["loop_sweep"] = loop_sweep_out
+            if str(trained_k) in loop_sweep_out and "metrics" in loop_sweep_out[str(trained_k)]:
+                row["metrics"] = loop_sweep_out[str(trained_k)]["metrics"]
+            else:
+                row["metrics"] = _run_lmeval_for_k(
+                    name, ckpt_dir, arm_out, gpu_idx, tasks, batch_size, eval_sig, force, num_loops=None
+                )
+        else:
+            row["metrics"] = _run_lmeval_for_k(
+                name, ckpt_dir, arm_out, gpu_idx, tasks, batch_size, eval_sig, force, num_loops=None
+            )
+    else:
+        row["metrics"] = {}
+
     tmp_json = res_json.with_suffix(".json.tmp")
     tmp_json.write_text(json.dumps(row, indent=2))
     os.replace(tmp_json, res_json)
@@ -342,11 +497,26 @@ def format_markdown(rows: list[dict[str, Any]]) -> str:
         m = r.get("metrics", {})
         vals = [f"{m[c]:.2f}" if m.get(c) is not None else "-" for c in cols]
         lines.append(f"| {r['arm']} | {bpb} | " + " | ".join(vals) + " |")
+    sweep_rows = [r for r in rows if r.get("loop_sweep")]
+    if sweep_rows:
+        all_ks = sorted({int(k) for r in sweep_rows for k in r["loop_sweep"].keys()})
+        lines.append("")
+        lines.append("### Loop Sweep (Holdout BPB)")
+        lines.append("| Arm | Trained K | " + " | ".join(f"K={k}" for k in all_ks) + " |")
+        lines.append("|---|---:|" + "|".join(["---:"] * len(all_ks)) + "|")
+        for r in sweep_rows:
+            sw = r["loop_sweep"]
+            tk = r.get("trained_num_loops", "-")
+            vals = [
+                f"{sw[str(k)]['holdout_bpb']:.5f}" if str(k) in sw and "holdout_bpb" in sw[str(k)] else "-"
+                for k in all_ks
+            ]
+            lines.append(f"| {r['arm']} | {tk} | " + " | ".join(vals) + " |")
     return "\n".join(lines) + "\n"
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Evaluate trained M1 checkpoints on holdout BPB + lm-eval suite.")
+    ap = argparse.ArgumentParser(description="Evaluate trained M1/M2 checkpoints on holdout BPB + lm-eval suite.")
     ap.add_argument("--ckpts", nargs="+", required=True, help="Pairs of name=path_to_hf_dir")
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--holdout-bin", type=Path, default=None)
@@ -355,6 +525,18 @@ def main() -> None:
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--tasks", default=DEFAULT_TASKS)
     ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument(
+        "--loop-sweep",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Optional test-time loop counts K to sweep on looped checkpoints (e.g. --loop-sweep 1 2 3 4 5)",
+    )
+    ap.add_argument(
+        "--sweep-lmeval",
+        action="store_true",
+        help="When --loop-sweep is set, also run lm-eval at each K (default: holdout BPB sweep + lm-eval at trained K)",
+    )
     ap.add_argument("--force", action="store_true", help="Ignore cached m1_eval_summary.json / lm-eval outputs")
     args = ap.parse_args()
 
@@ -385,6 +567,8 @@ def main() -> None:
                 tasks=args.tasks,
                 batch_size=args.batch_size,
                 force=args.force,
+                loop_sweep=args.loop_sweep,
+                sweep_lmeval=args.sweep_lmeval,
             )
         )
     md = format_markdown(rows)

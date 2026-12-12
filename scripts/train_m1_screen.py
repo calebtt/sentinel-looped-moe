@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Controlled M1 pretraining screen for comparing data curation filters at matched tokens & FLOPs.
+"""Controlled M1/M2 pretraining screen for comparing data curation filters and recurrent-depth looping.
 
-Trains a dense SentinelForCausalLM (`num_loops=1`, `num_experts=0`) from scratch on a packed
+Trains a dense or looped SentinelForCausalLM (`num_loops>=1`, `num_experts=0`) from scratch on a packed
 `uint16` token stream using Muon (NS-5, IEEE fp32 with TF32 disabled) + AdamW with a
 Warmup-Stable-Decay (WSD) schedule, atomic dual-optimizer GradScaler overflow handling,
 strict deterministic data-order kill-resume (bit-exact on CPU; standard Flash/MemEff SDPA
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -41,7 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sentinel_moe import SentinelConfig, SentinelForCausalLM, build_muon_adamw_optimizers  # noqa: E402
+from sentinel_moe import SentinelConfig, SentinelForCausalLM, SentinelMoE, build_muon_adamw_optimizers  # noqa: E402
 
 PRESETS: dict[str, dict[str, int]] = {
     "tiny": {
@@ -65,6 +66,15 @@ PRESETS: dict[str, dict[str, int]] = {
         "num_attention_heads": 10,
         "num_key_value_heads": 10,
     },
+}
+
+LEGACY_RESUME_DEFAULTS: dict[str, Any] = {
+    "num_loops": 1,
+    "num_prelude_layers": 0,
+    "num_coda_layers": 0,
+    "max_loops": 8,
+    "loop_clamp_idx": 3,
+    "override_config_json": None,
 }
 
 RESUME_STRICT_KEYS: tuple[str, ...] = (
@@ -92,7 +102,193 @@ RESUME_STRICT_KEYS: tuple[str, ...] = (
     "train_bin_sha256",
     "val_bin_sha256",
     "val_seqs",
+    "num_loops",
+    "num_prelude_layers",
+    "num_coda_layers",
+    "max_loops",
+    "loop_clamp_idx",
+    "override_config_json",
 )
+RESUME_CONFIG_KEYS: tuple[str, ...] = RESUME_STRICT_KEYS
+
+
+def parse_config_overrides(override_spec: str | None) -> tuple[dict[str, Any], str | None]:
+    """Parse optional JSON dict (inline string or file path) for SentinelConfig overrides."""
+    if override_spec is None or not override_spec.strip():
+        return {}, None
+    raw = override_spec.strip()
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+    else:
+        p = Path(raw)
+        if not p.exists():
+            raise FileNotFoundError(f"--override-config-json file not found: {p}")
+        parsed = json.loads(p.read_text())
+    if not isinstance(parsed, dict):
+        raise ValueError(f"--override-config-json must decode to a JSON object, got {type(parsed).__name__}")
+    valid_keys = set(inspect.signature(SentinelConfig.__init__).parameters.keys()) - {"self", "kwargs"}
+    unknown = sorted(set(parsed.keys()) - valid_keys)
+    if unknown:
+        raise ValueError(f"Unknown SentinelConfig key(s) in --override-config-json: {unknown}")
+    return parsed, json.dumps(parsed, sort_keys=True)
+
+
+def build_sentinel_config(
+    preset_name: str,
+    seq_len: int,
+    eos_token_id: int = 0,
+    vocab_size: int = 50304,
+    num_loops: int = 1,
+    num_prelude: int | None = None,
+    num_coda: int | None = None,
+    max_loops: int = 8,
+    loop_clamp_idx: int | None = 3,
+    config_overrides: dict[str, Any] | None = None,
+) -> SentinelConfig:
+    """Build and validate a dense or looped SentinelConfig from a preset + CLI loop flags."""
+    if preset_name not in PRESETS:
+        raise ValueError(f"Unknown preset {preset_name!r}; choose from {sorted(PRESETS.keys())}")
+    preset = PRESETS[preset_name]
+    overrides = dict(config_overrides) if config_overrides else {}
+    eff_num_loops = int(overrides.get("num_loops", num_loops))
+    eff_prelude = int(num_prelude) if num_prelude is not None else (2 if eff_num_loops > 1 else 0)
+    eff_coda = int(num_coda) if num_coda is not None else (2 if eff_num_loops > 1 else 0)
+    eff_max_loops = int(max_loops)
+    eff_clamp: int | None = None if (loop_clamp_idx is None or int(loop_clamp_idx) < 0) else int(loop_clamp_idx)
+
+    cfg_kwargs: dict[str, Any] = dict(
+        vocab_size=int(vocab_size),
+        hidden_size=preset["hidden_size"],
+        intermediate_size=preset["intermediate_size"],
+        num_hidden_layers=preset["num_hidden_layers"],
+        num_attention_heads=preset["num_attention_heads"],
+        num_key_value_heads=preset["num_key_value_heads"],
+        max_position_embeddings=int(seq_len),
+        tie_word_embeddings=True,
+        num_loops=eff_num_loops,
+        num_prelude_layers=eff_prelude,
+        num_coda_layers=eff_coda,
+        max_loops=eff_max_loops,
+        loop_clamp_idx=eff_clamp,
+        num_experts=0,
+        num_experts_per_tok=0,
+        bos_token_id=int(eos_token_id),
+        eos_token_id=int(eos_token_id),
+        pad_token_id=int(eos_token_id),
+    )
+    if overrides:
+        cfg_kwargs.update(overrides)
+
+    final_loops = int(cfg_kwargs["num_loops"])
+    final_max_loops = int(cfg_kwargs["max_loops"])
+    final_pre = int(cfg_kwargs["num_prelude_layers"])
+    final_coda = int(cfg_kwargs["num_coda_layers"])
+    final_layers = int(cfg_kwargs["num_hidden_layers"])
+    final_clamp = cfg_kwargs["loop_clamp_idx"]
+    if final_clamp is not None and int(final_clamp) < 0:
+        final_clamp = None
+        cfg_kwargs["loop_clamp_idx"] = None
+    if final_loops < 1:
+        raise ValueError(f"num_loops must be >= 1, got {final_loops}")
+    if final_max_loops < 1:
+        raise ValueError(f"max_loops must be >= 1, got {final_max_loops}")
+    if final_loops > final_max_loops:
+        raise ValueError(f"num_loops ({final_loops}) cannot exceed max_loops ({final_max_loops})")
+    if final_clamp is not None and not (0 <= int(final_clamp) < final_max_loops):
+        raise ValueError(f"loop_clamp_idx ({final_clamp}) must be in [0, {final_max_loops - 1}] or None")
+    if final_loops > 1:
+        n_core = final_layers - final_pre - final_coda
+        if final_pre < 1 or n_core < 1 or final_coda < 1:
+            raise ValueError(
+                f"Looped model (num_loops={final_loops}) requires prelude>=1, core>=1, coda>=1; "
+                f"got total={final_layers}, prelude={final_pre}, core={n_core}, coda={final_coda}"
+            )
+    else:
+        if final_pre < 0 or final_coda < 0 or (final_pre + final_coda) > final_layers:
+            raise ValueError(
+                f"Invalid layer split for num_loops=1: total={final_layers}, prelude={final_pre}, coda={final_coda}"
+            )
+    return SentinelConfig(**cfg_kwargs)
+
+
+def count_unique_params(model: torch.nn.Module) -> int:
+    """Count unique parameters in `model` (deduplicating tied weights by object identity)."""
+    seen: set[int] = set()
+    total = 0
+    for _, p in model.named_parameters():
+        if id(p) not in seen:
+            seen.add(id(p))
+            total += p.numel()
+    return int(total)
+
+
+def compute_model_weights_sha256(model: torch.nn.Module) -> str:
+    """Compute a deterministic, device-independent SHA-256 digest of all unique model parameters."""
+    h = hashlib.sha256()
+    seen: set[int] = set()
+    for name, param in sorted(model.named_parameters(), key=lambda kv: kv[0]):
+        if id(param) in seen:
+            continue
+        seen.add(id(param))
+        t = param.detach().to(device="cpu").contiguous()
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(tuple(t.shape)).encode("ascii"))
+        h.update(b"\0")
+        h.update(str(t.dtype).encode("ascii"))
+        h.update(b"\0")
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _block_active_matmul_params(blk: torch.nn.Module) -> int:
+    """Count matrix-multiply weights executed per token in a single SentinelBlock."""
+    attn = blk.attn
+    n = (
+        attn.q_proj.weight.numel()
+        + attn.k_proj.weight.numel()
+        + attn.v_proj.weight.numel()
+        + attn.o_proj.weight.numel()
+    )
+    if getattr(attn, "use_headwise_gate", False) and hasattr(attn, "head_gate"):
+        n += attn.head_gate.weight.numel()
+    mlp = blk.mlp
+    if isinstance(mlp, SentinelMoE):
+        n += mlp.router.weight.numel()
+        if mlp.shared_w_up is not None and mlp.shared_w_down is not None:
+            n += mlp.shared_w_up.weight.numel() + mlp.shared_w_down.weight.numel()
+        n += int(mlp.top_k) * (int(mlp.hidden_size) * int(mlp.moe_inter) * 2)
+    else:
+        n += mlp.w_up.weight.numel() + mlp.w_down.weight.numel()
+    return int(n)
+
+
+def compute_model_flops_per_token(model: SentinelForCausalLM, seq_len: int) -> dict[str, int]:
+    """Compute exact training FLOPs/token (fwd+bwd) accounting for prelude + K*core + coda + lm_head + causal SDPA."""
+    if model.is_looped:
+        k = int(model.config.num_loops)
+        n_pre = sum(_block_active_matmul_params(b) for b in model.prelude)
+        n_core = sum(_block_active_matmul_params(b) for b in model.core)
+        n_coda = sum(_block_active_matmul_params(b) for b in model.coda)
+        effective_layers = len(model.prelude) + k * len(model.core) + len(model.coda)
+        effective_block_params = n_pre + k * n_core + n_coda
+    else:
+        effective_layers = len(model.layers)
+        effective_block_params = sum(_block_active_matmul_params(b) for b in model.layers)
+    # lm_head executes a full [D, V] matmul per token even when tied to embed_tokens
+    lm_head_params = int(model.lm_head.weight.numel())
+    effective_params = int(effective_block_params + lm_head_params)
+    flops_matmul = 6 * effective_params
+    # Causal SDPA (QK^T + AV over lower triangle): 2 * seq_len * D fwd FLOPs/tok -> 6 * seq_len * D fwd+bwd per layer
+    flops_attn = 6 * int(effective_layers) * int(model.config.hidden_size) * int(seq_len)
+    return {
+        "effective_layers": int(effective_layers),
+        "effective_params": effective_params,
+        "flops_per_token_matmul": int(flops_matmul),
+        "flops_per_token_attn": int(flops_attn),
+        "flops_per_token": int(flops_matmul + flops_attn),
+    }
 
 
 def wsd_lr_scale(
@@ -206,6 +402,7 @@ def eval_holdout_bpb(
     val_total_bytes: int,
     device: torch.device,
     eval_mbs: int = 8,
+    num_loops: int | None = None,
 ) -> tuple[float, float]:
     """Exact IEEE fp32 cross-entropy and holdout bits-per-byte on the first `val_seqs` sequences."""
     if val_seqs <= 0:
@@ -218,6 +415,9 @@ def eval_holdout_bpb(
     torch.backends.cudnn.allow_tf32 = False
     total_nll = 0.0
     total_pred_toks = 0
+    fwd_kwargs: dict[str, Any] = {"chunked_loss": True, "loss_chunk_tokens": 2048}
+    if num_loops is not None:
+        fwd_kwargs["num_loops"] = int(num_loops)
     try:
         for start in range(0, val_seqs, eval_mbs):
             end = min(start + eval_mbs, val_seqs)
@@ -225,7 +425,7 @@ def eval_holdout_bpb(
             arr = np.asarray(holdout_mm[start * seq_len : end * seq_len], dtype=np.int64).reshape(bs, seq_len)
             x = torch.from_numpy(arr).to(device, non_blocking=True)
             with torch.amp.autocast(device.type, enabled=False):
-                out = raw_model(input_ids=x, labels=x, chunked_loss=True, loss_chunk_tokens=2048)
+                out = raw_model(input_ids=x, labels=x, **fwd_kwargs)
             n_pred = bs * (seq_len - 1)
             total_nll += float(out.loss.item()) * n_pred
             total_pred_toks += n_pred
@@ -270,13 +470,27 @@ def step_optimizers(
 
 
 def validate_resume_meta(saved_meta: dict[str, Any], expected_meta: dict[str, Any]) -> None:
-    """Reject checkpoint resume if any run-defining hyperparameter, schedule, precision, or data digest differs."""
+    """Reject checkpoint resume if any run-defining hyperparameter, loop config, schedule, precision, or data digest differs."""
     mismatches = []
     for k in RESUME_STRICT_KEYS:
-        if k not in saved_meta:
-            mismatches.append(f"{k}: missing in checkpoint (expected {expected_meta[k]!r})")
-        elif saved_meta[k] != expected_meta[k]:
-            mismatches.append(f"{k}: saved={saved_meta[k]!r} != requested={expected_meta[k]!r}")
+        if k in LEGACY_RESUME_DEFAULTS:
+            default_val = LEGACY_RESUME_DEFAULTS[k]
+            exp_val = expected_meta.get(k, default_val)
+            if k not in saved_meta:
+                if exp_val != default_val:
+                    mismatches.append(f"{k}: missing in checkpoint (expected {exp_val!r})")
+            elif saved_meta[k] != exp_val:
+                mismatches.append(f"{k}: saved={saved_meta[k]!r} != requested={exp_val!r}")
+        else:
+            if k not in saved_meta:
+                mismatches.append(f"{k}: missing in checkpoint (expected {expected_meta[k]!r})")
+            elif saved_meta[k] != expected_meta[k]:
+                mismatches.append(f"{k}: saved={saved_meta[k]!r} != requested={expected_meta[k]!r}")
+    if "init_weight_sha256" in saved_meta and "init_weight_sha256" in expected_meta:
+        if saved_meta["init_weight_sha256"] != expected_meta["init_weight_sha256"]:
+            mismatches.append(
+                f"init_weight_sha256: saved={saved_meta['init_weight_sha256']!r} != requested={expected_meta['init_weight_sha256']!r}"
+            )
     if mismatches:
         raise ValueError("Resume checkpoint metadata mismatch:\n  - " + "\n  - ".join(mismatches))
 
@@ -382,6 +596,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--val-bin", type=Path, default=None, help="Optional uint16 holdout .bin for inline BPB eval")
     ap.add_argument("--out-dir", required=True, type=Path, help="Output directory for checkpoints and logs")
     ap.add_argument("--preset", choices=sorted(PRESETS.keys()), default="91m")
+    ap.add_argument(
+        "--num-loops",
+        type=int,
+        default=1,
+        help="Recurrent core loops (1 = dense non-looped M1 control; >1 = prelude + core*K + coda)",
+    )
+    ap.add_argument(
+        "--num-prelude",
+        type=int,
+        default=None,
+        help="Number of prelude layers (default: 0 when --num-loops 1, 2 when --num-loops > 1)",
+    )
+    ap.add_argument(
+        "--num-coda",
+        type=int,
+        default=None,
+        help="Number of coda layers (default: 0 when --num-loops 1, 2 when --num-loops > 1)",
+    )
+    ap.add_argument("--max-loops", type=int, default=8, help="Max supported test-time loops (loop_emb/inject table size)")
+    ap.add_argument(
+        "--loop-clamp-idx",
+        type=int,
+        default=3,
+        help="Clamp loop_emb/inject/v_res index at this 0-based loop index (negative disables clamping)",
+    )
+    ap.add_argument(
+        "--override-config-json",
+        type=str,
+        default=None,
+        help="Optional JSON object string (or path to JSON file) overriding SentinelConfig fields",
+    )
     ap.add_argument("--tokenizer", default="calebt9990/sentinel-looped-moe-222m-a70m")
     ap.add_argument("--gpu", type=int, default=0, help="Logical CUDA GPU index (CUDA_DEVICE_ORDER=PCI_BUS_ID)")
     ap.add_argument(
@@ -502,31 +747,33 @@ def main(argv: list[str] | None = None) -> None:
     if use_cuda:
         torch.cuda.manual_seed_all(args.seed)
 
-    preset = PRESETS[args.preset]
     vocab_size = 50304
     if hasattr(tok, "__len__") and len(tok) > vocab_size:
         raise ValueError(f"Tokenizer vocab length ({len(tok)}) exceeds model vocab_size ({vocab_size})")
-    cfg = SentinelConfig(
-        vocab_size=vocab_size,
-        hidden_size=preset["hidden_size"],
-        intermediate_size=preset["intermediate_size"],
-        num_hidden_layers=preset["num_hidden_layers"],
-        num_attention_heads=preset["num_attention_heads"],
-        num_key_value_heads=preset["num_key_value_heads"],
-        max_position_embeddings=args.seq_len,
-        tie_word_embeddings=True,
-        num_loops=1,
-        num_prelude_layers=0,
-        num_coda_layers=0,
-        num_experts=0,
-        num_experts_per_tok=0,
-        bos_token_id=int(tok.eos_token_id or 0),
+    config_overrides, canonical_override_json = parse_config_overrides(args.override_config_json)
+    cfg = build_sentinel_config(
+        preset_name=args.preset,
+        seq_len=args.seq_len,
         eos_token_id=int(tok.eos_token_id or 0),
-        pad_token_id=int(tok.eos_token_id or 0),
+        vocab_size=vocab_size,
+        num_loops=args.num_loops,
+        num_prelude=args.num_prelude,
+        num_coda=args.num_coda,
+        max_loops=args.max_loops,
+        loop_clamp_idx=args.loop_clamp_idx,
+        config_overrides=config_overrides,
     )
     raw_model = SentinelForCausalLM(cfg).to(device)
-    n_params = sum(p.numel() for p in raw_model.parameters())
-    n_nonemb = n_params - raw_model.embed_tokens.weight.numel()
+    init_weight_sha256 = compute_model_weights_sha256(raw_model)
+    unique_params = count_unique_params(raw_model)
+    n_params = unique_params
+    n_nonemb = unique_params - raw_model.embed_tokens.weight.numel()
+    flops_info = compute_model_flops_per_token(raw_model, args.seq_len)
+    n_core_layers = (
+        int(cfg.num_hidden_layers - cfg.num_prelude_layers - cfg.num_coda_layers)
+        if cfg.num_loops > 1
+        else int(cfg.num_hidden_layers)
+    )
 
     # IEEE fp32 Newton-Schulz (`muon_use_bf16=False`, `allow_tf32=False`) on all hardware
     opt_muon, opt_adam = build_muon_adamw_optimizers(
@@ -546,7 +793,21 @@ def main(argv: list[str] | None = None) -> None:
         "preset": args.preset,
         "tokenizer": args.tokenizer,
         "params_total": n_params,
+        "unique_params": unique_params,
         "params_nonemb": n_nonemb,
+        "num_loops": int(cfg.num_loops),
+        "num_prelude_layers": int(cfg.num_prelude_layers),
+        "num_core_layers": n_core_layers,
+        "num_coda_layers": int(cfg.num_coda_layers),
+        "max_loops": int(cfg.max_loops),
+        "loop_clamp_idx": cfg.loop_clamp_idx,
+        "override_config_json": canonical_override_json,
+        "effective_layers": flops_info["effective_layers"],
+        "effective_params": flops_info["effective_params"],
+        "flops_per_token": flops_info["flops_per_token"],
+        "flops_per_token_matmul": flops_info["flops_per_token_matmul"],
+        "flops_per_token_attn": flops_info["flops_per_token_attn"],
+        "init_weight_sha256": init_weight_sha256,
         "gpu_idx": args.gpu,
         "gpu_name": gpu_name,
         "amp_dtype": amp_label,
@@ -612,8 +873,16 @@ def main(argv: list[str] | None = None) -> None:
         torch.compile(raw_model, options={"triton.cudagraphs": False}) if (args.compile and use_cuda) else raw_model
     )
     (args.out_dir / "train_meta.json").write_text(json.dumps(meta, indent=2))
+    arch_desc = (
+        f"looped {cfg.num_prelude_layers}+{n_core_layers}x{cfg.num_loops}+{cfg.num_coda_layers} "
+        f"(eff_L={flops_info['effective_layers']})"
+        if cfg.num_loops > 1
+        else f"dense L={cfg.num_hidden_layers}"
+    )
     print(
-        f"[init] arm={args.arm} preset={args.preset} ({n_params/1e6:.1f}M/{n_nonemb/1e6:.1f}M nonemb) | "
+        f"[init] arm={args.arm} preset={args.preset} {arch_desc} "
+        f"({unique_params/1e6:.2f}M uniq/{n_nonemb/1e6:.2f}M nonemb, {flops_info['flops_per_token']/1e9:.3f} GF/tok, "
+        f"init={init_weight_sha256[:12]}) | "
         f"GPU{args.gpu}={gpu_name} amp={amp_label} tf32=False compile={meta['compiled']} | "
         f"steps={total_steps:,} ({meta['total_tokens']/1e9:.3f}B tok, decay@{decay_start_step:,})",
         flush=True,
