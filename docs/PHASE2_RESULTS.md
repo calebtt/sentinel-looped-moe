@@ -78,7 +78,7 @@ At compiled steady state on A100, `Sentinel-34M` runs **`33.90×`** faster in do
 
 ### B. Uncertainty Estimators & Paired Item-Level Bootstrap for Interaction `I`
 
-Because `n = 2` paired training seeds (`df = 1`) leaves small-sample uncertainty, we report BOTH across-seed estimators (paired-seed SE and conservative 4-cell mix-SD SE) AND a deterministic `10,000`-resample stratified paired item-level bootstrap over all `2,500` identical non-math items (`5 × 500`; note the item bootstrap fixes the 2 training seeds and measures finite-item evaluation uncertainty, complementing across-seed SEs):
+Because `n = 2` paired training seeds (`df = 1`) leaves small-sample uncertainty, we report BOTH across-seed estimators (paired-seed SE and conservative 4-cell mix-SD SE) AND a deterministic `10,000`-resample stratified paired item-level bootstrap over all `2,500` identical non-math items (`5 × 500`; note the item bootstrap fixes the 2 training seeds and measures finite-item evaluation uncertainty, complementing across-seed SEs). Seed-level uncertainty dominates (conservative 4-cell SE gives `1.9σ`); with `n = 2` seeds the interaction is suggestive, not established:
 
 | `ProcGen-ICL` Endpoint | `s42` / `s137` | **2-Seed `I`** | Paired-Seed SE (`df=1`) | Conservative 4-Cell Mix-SD SE | Paired Item Bootstrap 95% CI (`N=2,500`) |
 |---|---:|---:|---:|---:|---|
