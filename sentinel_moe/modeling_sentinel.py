@@ -21,8 +21,10 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 try:
     from .configuration_sentinel import SentinelConfig, SentinelCuratorConfig
+    from .engram import EngramLayer, build_identity_lut
 except ImportError:
     from configuration_sentinel import SentinelConfig, SentinelCuratorConfig
+    from engram import EngramLayer, build_identity_lut
 
 
 _BEGIN_DOC_RE = re.compile(r"\\begin\{document\}", re.IGNORECASE)
@@ -406,6 +408,63 @@ class SentinelForCausalLM(PreTrainedModel):
         if config.tie_word_embeddings:
             self.tie_weights()
 
+        # Construct Engram layers strictly AFTER post_init() so core backbone W_0(seed) is bit-identical
+        # to the non-Engram baseline and Engram's zero-residual init (E=0, Conv1D=0, W_K/W_V~N(0,0.02))
+        # is never overwritten by _init_weights().
+        engram_layers = list(getattr(config, "engram_layers", None) or [])
+        self.has_engram = len(engram_layers) > 0
+        if self.has_engram:
+            n_layers = int(config.num_hidden_layers)
+            if len(set(engram_layers)) != len(engram_layers):
+                raise ValueError(f"Duplicate entries in engram_layers={engram_layers}")
+            if self.is_looped:
+                coda_start = n_layers - int(config.num_coda_layers)
+                for idx in engram_layers:
+                    if not (0 <= idx <= int(config.num_prelude_layers) or coda_start <= idx < n_layers):
+                        raise ValueError(
+                            f"Looped Engram layer idx={idx} must be in prelude/prelude-out [0..{config.num_prelude_layers}] "
+                            f"or coda [{coda_start}..{n_layers - 1}] so O(1) lookup runs ONCE per token (never inside core loop)."
+                        )
+            else:
+                for idx in engram_layers:
+                    if not (0 <= idx < n_layers):
+                        raise ValueError(f"engram_layers idx={idx} out of range [0, {n_layers - 1}]")
+
+            self.register_buffer("engram_canon_lut", build_identity_lut(config.vocab_size), persistent=True)
+            per_layer_params = max(1, int(config.engram_table_params) // len(engram_layers))
+            self.engram_modules = nn.ModuleDict(
+                {
+                    str(layer_idx): EngramLayer(
+                        hidden_size=config.hidden_size,
+                        layer_table_params=per_layer_params,
+                        num_heads=config.engram_num_heads,
+                        d_head=config.engram_d_head,
+                        max_ngram=config.engram_max_ngram,
+                        conv_kernel=config.engram_conv_kernel,
+                        rms_norm_eps=config.rms_norm_eps,
+                        layer_slot_idx=slot_i,
+                        initializer_range=config.initializer_range,
+                    )
+                    for slot_i, layer_idx in enumerate(sorted(engram_layers))
+                }
+            )
+        else:
+            self.engram_modules = None
+
+    @torch.no_grad()
+    def set_engram_canonical_lut(self, lut: torch.Tensor) -> None:
+        """Install a precomputed canonicalization LUT into the persistent `engram_canon_lut` buffer."""
+        if not self.has_engram:
+            return
+        if lut.shape != (self.config.vocab_size,):
+            raise ValueError(f"Expected LUT shape ({self.config.vocab_size},), got {tuple(lut.shape)}")
+        self.engram_canon_lut.copy_(lut.to(device=self.engram_canon_lut.device, dtype=torch.int64))
+
+    def _engram_canon_ids(self, input_ids: torch.Tensor) -> Optional[torch.Tensor]:
+        if not self.has_engram:
+            return None
+        return self.engram_canon_lut[input_ids]
+
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
 
@@ -524,18 +583,27 @@ class SentinelForCausalLM(PreTrainedModel):
         """Run backbone through final_norm without projecting through lm_head."""
         _, T = input_ids.shape
         x = self.embed_tokens(input_ids)
+        canon_ids = self._engram_canon_ids(input_ids)
         cos, sin = self.rope.get(T, x.device, x.dtype)
         v0: Optional[torch.Tensor] = None
 
         if not self.is_looped:
-            for blk in self.layers:
+            for bi, blk in enumerate(self.layers):
+                if self.has_engram and str(bi) in self.engram_modules:
+                    x = self.engram_modules[str(bi)](x, canon_ids)
                 x, v0 = blk(x, cos, sin, v0, loop_idx=0)
             return self.final_norm(x)
 
         K = int(num_loops) if num_loops is not None else int(self.config.num_loops)
         K = max(1, min(K, self.config.max_loops))
-        for blk in self.prelude:
+        for pi, blk in enumerate(self.prelude):
+            if self.has_engram and str(pi) in self.engram_modules:
+                x = self.engram_modules[str(pi)](x, canon_ids)
             x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+        # Prelude-output Engram runs ONCE per token before core loops (Layer-2 equivalent)
+        pre_out_key = str(len(self.prelude))
+        if self.has_engram and pre_out_key in self.engram_modules:
+            x = self.engram_modules[pre_out_key](x, canon_ids)
         x0 = x
         clamp_idx = self.config.loop_clamp_idx
         h = x0
@@ -549,7 +617,11 @@ class SentinelForCausalLM(PreTrainedModel):
                 h = self.inject_norm(h + alpha * x0) + step_vec
             for blk in self.core:
                 h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx)
-        for blk in self.coda:
+        coda_start = int(self.config.num_hidden_layers) - len(self.coda)
+        for ci, blk in enumerate(self.coda):
+            ckey = str(coda_start + ci)
+            if self.has_engram and ckey in self.engram_modules:
+                h = self.engram_modules[ckey](h, canon_ids)
             h, v0 = blk(h, cos, sin, v0, loop_idx=0)
         return self.final_norm(h)
 
@@ -585,16 +657,30 @@ class SentinelForCausalLM(PreTrainedModel):
         return total_nll / valid_total.float()
 
     def _run_coda_hidden(
-        self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, v0: Optional[torch.Tensor]
+        self,
+        h: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        v0: Optional[torch.Tensor],
+        canon_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        for blk in self.coda:
+        coda_start = int(self.config.num_hidden_layers) - len(self.coda)
+        for ci, blk in enumerate(self.coda):
+            ckey = str(coda_start + ci)
+            if self.has_engram and canon_ids is not None and ckey in self.engram_modules:
+                h = self.engram_modules[ckey](h, canon_ids)
             h, v0 = blk(h, cos, sin, v0, loop_idx=0)
         return self.final_norm(h)
 
     def _run_coda_logits(
-        self, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, v0: Optional[torch.Tensor]
+        self,
+        h: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        v0: Optional[torch.Tensor],
+        canon_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        hidden = self._run_coda_hidden(h, cos, sin, v0)
+        hidden = self._run_coda_hidden(h, cos, sin, v0, canon_ids=canon_ids)
         if self.config.tie_word_embeddings and self.lm_head.weight.data_ptr() != self.embed_tokens.weight.data_ptr():
             self.lm_head.weight = self.embed_tokens.weight
         return self.lm_head(hidden)
@@ -617,6 +703,7 @@ class SentinelForCausalLM(PreTrainedModel):
         """
         _, T = input_ids.shape
         x = self.embed_tokens(input_ids)
+        canon_ids = self._engram_canon_ids(input_ids)
         cos, sin = self.rope.get(T, x.device, x.dtype)
 
         aux_hidden: Optional[torch.Tensor] = None
@@ -653,6 +740,8 @@ class SentinelForCausalLM(PreTrainedModel):
 
         if not self.is_looped:
             for bi, blk in enumerate(self.layers):
+                if self.has_engram and str(bi) in self.engram_modules:
+                    x = self.engram_modules[str(bi)](x, canon_ids)
                 if use_ckpt:
                     x, v0 = _ckpt_block_call(blk, bi, 0, 0, x, v0)
                 else:
@@ -661,8 +750,14 @@ class SentinelForCausalLM(PreTrainedModel):
         else:
             K = int(req_loops) if req_loops is not None else int(self.config.num_loops)
             K = max(1, min(K, self.config.max_loops))
-            for blk in self.prelude:
+            for pi, blk in enumerate(self.prelude):
+                if self.has_engram and str(pi) in self.engram_modules:
+                    x = self.engram_modules[str(pi)](x, canon_ids)
                 x, v0 = blk(x, cos, sin, v0, loop_idx=0, pass_idx=0)
+            # Prelude-output Engram runs ONCE per token before core loops (Layer-2 equivalent)
+            pre_out_key = str(len(self.prelude))
+            if self.has_engram and pre_out_key in self.engram_modules:
+                x = self.engram_modules[pre_out_key](x, canon_ids)
             x0 = x
 
             eff_aux = (
@@ -687,9 +782,9 @@ class SentinelForCausalLM(PreTrainedModel):
                     else:
                         h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx, pass_idx=k)
                 if k == eff_aux:
-                    aux_hidden = self._run_coda_hidden(h, cos, sin, v0)
+                    aux_hidden = self._run_coda_hidden(h, cos, sin, v0, canon_ids=canon_ids)
 
-            final_hidden = self._run_coda_hidden(h, cos, sin, v0)
+            final_hidden = self._run_coda_hidden(h, cos, sin, v0, canon_ids=canon_ids)
 
         if chunked_loss and labels is not None:
             loss_main = self._chunked_ce_loss(final_hidden, labels, chunk_tokens=loss_chunk_tokens)
