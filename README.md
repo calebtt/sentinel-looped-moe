@@ -68,9 +68,29 @@ Benchmarked on **identical `4,096` FineWeb-10BT Shard-0 documents** (`max_length
 | **A100-SXM4-40GB** | eager `bf16` | `2,808.1 ± 13.9` docs/s | `1,862.7 ± 0.5` docs/s | **`1.51×`** | **`7.5×`** | `2,458` vs `3,552 MiB` (`-30.8%`) |
 | **A100-SXM4-40GB** | `torch.compile(dynamic=True)` `bf16` | **`7,182.5 ± 18.3`** docs/s | `2,028.0 ± 3.5` docs/s | **`3.54×`** | **`17.7×`** | `1,181` vs `2,033 MiB` (**`-41.9%`**) |
 
-*Comparison scope note:* Multi-axis [`princeton-nlp/QuRater-1.3B`](https://huggingface.co/princeton-nlp/QuRater-1.3B) (`1.28B` dense params — `37×` total / `66×` active params vs `Sentinel-34M`, outputting `Writing Style`, `Required Expertise`, `Facts and Trivia`, and `Educational Value`) was not included in the `14.87M`-doc full-corpus M0 screen due to compute cost; a matched `10,000`-doc FineWeb Shard-0 comparison (per-axis-pair rank correlation, top-30% overlap against both `Sentinel-34M` and `FineWeb-Edu 109M`, and same-GPU throughput) is queued next.
+### Head-to-Head vs `QuRater-1.3B` (`10,000` Shard-0 Docs, Same-GPU A100)
 
-*Active work:* Our Phase-2 `2×2` factorial (`Web` vs organic `STEM+Code+Web` mixture × dense `K=1` vs recurrent-depth `K=3` `2+8×3+2`, with format-confound controls) is currently running and will be published once all runs and controls complete.
+On the first `10,000` FineWeb-10BT Shard-0 docs (same-GPU Colab A100-40GB `bf16`, `max_length=512`, full tables in [`docs/PHASE2_RESULTS.md`](docs/PHASE2_RESULTS.md)):
+- **Throughput & VRAM:** `Sentinel-34M` (`19.35M` active, 5 axes) runs **`17.44×`** faster eager (`2,808.1` vs `161.1 docs/s`, `21.79×`/axis) and **`33.90×`** faster compiled (`7,182.5` vs `211.9 docs/s`, **`42.37×`** axis-scores/s) at **`4.4×` lower peak VRAM** (`1,181` vs `5,159 MiB`) than [`princeton-nlp/QuRater-1.3B`](https://huggingface.co/princeton-nlp/QuRater-1.3B) (`1.28B` dense, 4 axes).
+- **Rank correlation & overlap (`N = 10,000`):** `sentinel_knowledge` (`knowledge_importance`) beats `FineWeb-Edu 109M` on `QuRater:Required Expertise` (`ρ = +0.766` / `70.1%` top-30% overlap vs `+0.686` / `62.3%`), while `FineWeb-Edu 109M` leads on `QuRater:Educational Value` (`+0.712` vs `+0.620`) and `QuRater:Facts and Trivia` (`+0.615` vs `+0.584`), and `QuRater`'s 4 axes are more mutually orthogonal (`ρ = 0.425–0.735`) than `Sentinel-34M`'s (`ρ = 0.723–0.972`). Downstream `2.0B`-token LM pretraining was not run for `QuRater-1.3B`.
+
+---
+
+## Phase-2 Complete 2-Seed `2×2` Factorial (`Arch × Data`, `8/8` Cells)
+
+To separate organic domain data from recurrent depth at fixed parameter count, we ran a complete 2-seed paired `2×2` factorial (`91.28M` unique params [`+0.0063%` vs dense], `2.000B` tokens, 2 paired seeds `42`/`137`, fixed `K=3` [`2+8×3+2`, `loop_clamp_idx=2`] costing **`1.90×` training AND inference FLOPs**, bit-identical `W_0` within architecture, `skipped_steps=0`, exact IEEE `fp32` evaluation). The organic STEM+Code+Web diet (`iqmix_v1`: `50%` FineWeb-Edu top-30%, `25%` OpenWebMath, `15%` `codeparrot-clean`, `5%` Proof-Pile-2 `algebraic-stack`, `5%` preamble-stripped arXiv-math; strictly non-synthetic, Pile-decontaminated) is a **hand-built domain mix**—not selected by Sentinel or QuRater. Full tables, bootstrap CIs, blank-line masks, and gate scorecards are in [`docs/PHASE2_RESULTS.md`](docs/PHASE2_RESULTS.md).
+
+| Cell (`91.28M` uniq, `2.0B` tok, 2 seeds) | `ProcGen-ICL v1b` Acc% ↑ | `v1b` Margin ↑ | `core7` ↑ | `LAMBADA` ↑ | `Margin6` ↑ | `CSQA` Margin ↑ | Masked `Clean8` BPB ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `D-W` (Dense `12L`, Web) | `39.42 ± 0.26` | `0.11535` | `43.81 ± 0.12` | `29.26 ± 0.17` | `0.02701` | `0.12499` | `1.44977` |
+| `D-M` (Dense `12L`, Organic Mix) | `52.76 ± 0.20` | `0.27180` | `42.85 ± 0.16` | `26.88 ± 0.55` | `0.02250` | `0.09746` | `1.10902` |
+| `L-W` (Looped `K=3`, `1.90×` FLOPs, Web) | `40.38 ± 0.38` | `0.11377` | **`44.48 ± 0.11`** | **`30.39 ± 0.19`** | **`0.02782`** | **`0.12581`** | `1.42312` |
+| `L-M` (Looped `K=3`, `1.90×` FLOPs, Mix) | **`57.54 ± 0.10`** | **`0.33315`** | `43.29 ± 0.31` | `29.52 ± 0.38` | `0.02613` | `0.09669` | **`1.08968`** |
+| *`P2` (Dense `300M` Anneal — **FAIL**)* | `48.70 ± 1.74` | `0.21644` | `43.45 ± 0.13` | `27.73 ± 0.76` | `0.02522` | `0.10545` | `1.13272` |
+
+**Honest Phase-2 takeaways (all caveats attached):**
+- **Organic domain mix drives in-context retrieval & pattern induction (`v1b`):** On the format-neutral `ProcGen-ICL v1b` probe (`scripts/procgen_icl.py`, zero `\n\n`/`->`/`=`/`[]`), `iqmix_v1` lifts non-math accuracy by **`+13.34 ± 0.46pp`** (`D-M − D-W`), with `K=3` looping (`1.90×` training & inference FLOPs) adding `+4.78 ± 0.30pp` on mix vs `+0.96 ± 0.64pp` on web — an ordinal interaction `I = +3.82pp` (`+4.76 / +2.88`; paired-seed SE `±0.94pp`, conservative 4-cell SE `±2.03pp`; paired item-level bootstrap 95% CI `[+1.68, +5.92]`, `p = 0.0008`, noting finite-item vs seed uncertainty) and continuous margin `I` of `+0.06293` (`v1b`) / `+0.06540 ± 0.00020` (`v1`). Seed-level uncertainty dominates (conservative 4-cell SE gives `1.9σ`); with `n = 2` seeds the interaction is suggestive, not established. Per-parameter parity is exact; **iso-FLOP parity is untested**.
+- **What did NOT work or replicate:** `D-M` swaps `kv_lookup` / `list_ops` across seeds (`56.4/61.0` vs `72.8/46.2`) while `L-M` holds both (`77.0/58.2` & `73.2/64.2`), so `I_kv = +7.5 ± 15.7pp` flipped sign (no replicated `kv_lookup` circuit); `p_hop` remains dead at chance (`26.5%`) through `410M`; `L-M` matches `D-W` on `LAMBADA` (`+0.26pp` is noise), **does NOT rescue `CSQA` (`-0.0283` vs `D-W`, identical to `D-M`'s `-0.0275`)**, and trails on `core7` (`L-W 44.48% > D-W 43.81% > L-M 43.29%`); evaluating `L-M` at `K=4` drops **`-10.76pp`** (no test-time depth extrapolation); FineWeb's stripped `\n\n` (`187,187`) tokens caused apparent prose Pile-BPB gains that flip sign to `+0.014`..`+0.029` when masked; and `P2` (`300M`-tok anneal) kept `~70%` of `v1b` (`48.70%`) but **failed** its `CSQA`/`LAMBADA`/`core7` gates. Dual pre-registered audit scorecards split accordingly: **4/4 composite gates PASS**, **strict mechanism + CSQA-rescue gates FAIL**.
 
 ---
 
@@ -110,6 +130,9 @@ Full ledger with numbers, reasons, and *"revisit when"* conditions: [`docs/HYPOT
 - **Dropping `x0` loop injection, hashed bigram embeddings, small-scale MTP, and synthetic math-code splicing:** All regressed or failed to beat controls on unbiased holdout BPB.
 - **Separating web filters on aggregate benchmarks at `91M / 2B`:** Every top-30% web filter (`FineWeb-Edu`, `DCLM`, and all 5 Sentinel axes) landed within `~1pp` `avg_core8` (`40.3–41.3%`) against a `~0.6pp` paired seed SD, with all arms near chance on `MMLU-Cloze`.
 - **Gating small-LM curation on `BoolQ`:** Yes-rate collapse (`33.6% → 94.6%` predicted-yes across paired seeds of `fineweb_edu`, where `gold-yes = 62.5%`) produces `>13pp` accuracy swings unrelated to comprehension.
+- **Test-time depth extrapolation beyond trained `K=3` on fixed-`K` `91M` models:** Evaluating `L-M` at `K=4` drops `ProcGen-ICL v1b` by **`-10.76pp`** (`-8.56 / -12.96`) on both seeds.
+- **Rescuing world-knowledge commonsense (`CSQA`) via `K=3` looping or `300M`-token mid-training anneal (`P2`):** `L-M` leaves `CSQA` unchanged (`-0.0283` vs `D-W`, identical to `D-M`'s `-0.0275`), and `P2` failed its `CSQA` (`-0.0195`), `LAMBADA` (`-1.53pp`), and `core7` (`-0.35pp`) gates.
+- **Unmasked cross-corpus Pile prose BPB comparisons against FineWeb:** FineWeb strips `\n\n` (`9 / 50M` vs `214K / 50M` in `iqmix_v1`), creating fake `-0.02` to `-0.03` prose BPB gains that flip sign (`+0.014`..`+0.029`) when `187,187` is masked.
 
 ---
 
@@ -176,6 +199,21 @@ python scripts/score_corpus.py \
   --min-score 3.5
 ```
 
+### 4. Generate & Run Format-Neutral `ProcGen-ICL` (`v1b` Primary / `v1` Secondary)
+
+```bash
+# Generate & verify deterministic 3,000-item format-neutral v1b suite on CPU
+python scripts/procgen_icl.py --variant v1b --generate-only --suite-path procgen_icl_v1b.json
+
+# Evaluate any HF causal LM in exact IEEE fp32 (with optional --loop-sweep for looped models)
+python scripts/procgen_icl.py \
+  --variant v1b \
+  --suite-path procgen_icl_v1b.json \
+  --model calebt9990/sentinel-looped-moe-222m-a70m \
+  --loop-sweep 1 2 3 4 \
+  --output-json procgen_v1b_results.json
+```
+
 ---
 
 ## Repository Layout
@@ -189,12 +227,15 @@ sentinel-looped-moe/
 ├── scripts/
 │   ├── score_corpus.py             # 1-stage / 2-stage cascade corpus curation CLI
 │   ├── train_m1_screen.py          # Controlled M1/Phase-2 dense & looped (2+8xK+2) trainer
-│   └── eval_m1_screen.py           # Exact IEEE fp32 holdout BPB, lm-eval & K-sweep evaluator
+│   ├── eval_m1_screen.py           # Exact IEEE fp32 holdout BPB, lm-eval & K-sweep evaluator
+│   └── procgen_icl.py              # Standalone ProcGen-ICL (v1b/v1) generator & exact fp32 evaluator
 ├── docs/
 │   ├── HYPOTHESES.md               # Grep-able hypothesis ledger (verdict, numbers, why, revisit-when)
+│   ├── PHASE2_RESULTS.md           # QuRater-1.3B comparison, 8-cell 2x2 factorial, controls & P2 anneal
 │   └── RESEARCH_LOG.md             # Full ablation tables, negative results, curator & OOD audits
 ├── tests/
-│   └── test_smoke.py               # Architecture, MoE, Muon, M1/looped trainer & eval smoke tests
+│   ├── test_smoke.py               # Architecture, MoE, Muon, M1/looped trainer & eval smoke tests
+│   └── test_procgen_icl.py         # ProcGen-ICL v1b format neutrality, determinism, balance & scoring tests
 ├── pyproject.toml
 └── LICENSE                         # Apache-2.0
 ```
