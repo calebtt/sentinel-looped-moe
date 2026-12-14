@@ -450,6 +450,34 @@ class SentinelForCausalLM(PreTrainedModel):
             )
         else:
             self.engram_modules = None
+        self.last_forward_engram_fires: int = 0
+        self.last_forward_engram_layer_fires: dict[str, int] = {}
+
+    def _finalize_engram_fire_check(
+        self,
+        layer_fires: dict[str, int],
+        extra_coda_pass: bool = False,
+    ) -> None:
+        """Runtime guard verifying every configured Engram module fires strictly outside the core loop."""
+        total_fires = sum(layer_fires.values())
+        if self.has_engram and self.engram_modules is not None:
+            expected_fires = len(self.engram_modules)
+            if extra_coda_pass and self.is_looped:
+                coda_start = int(self.config.num_hidden_layers) - len(self.coda)
+                expected_fires += sum(
+                    1 for ci in range(len(self.coda)) if str(coda_start + ci) in self.engram_modules
+                )
+            if total_fires != expected_fires:
+                raise RuntimeError(
+                    f"Engram runtime fire-count violation: fired {total_fires}x, expected exactly "
+                    f"{expected_fires}x (per_layer={layer_fires})."
+                )
+        else:
+            if total_fires != 0:
+                raise RuntimeError(f"Unexpected Engram fire(s) when has_engram=False: {layer_fires}")
+        if not torch.compiler.is_compiling():
+            self.last_forward_engram_fires = total_fires
+            self.last_forward_engram_layer_fires = dict(layer_fires)
 
     @torch.no_grad()
     def set_engram_canonical_lut(self, lut: torch.Tensor) -> None:
@@ -586,24 +614,31 @@ class SentinelForCausalLM(PreTrainedModel):
         canon_ids = self._engram_canon_ids(input_ids)
         cos, sin = self.rope.get(T, x.device, x.dtype)
         v0: Optional[torch.Tensor] = None
+        engram_layer_fires: dict[str, int] = {}
 
         if not self.is_looped:
             for bi, blk in enumerate(self.layers):
-                if self.has_engram and str(bi) in self.engram_modules:
-                    x = self.engram_modules[str(bi)](x, canon_ids)
+                bkey = str(bi)
+                if self.has_engram and bkey in self.engram_modules:
+                    x = self.engram_modules[bkey](x, canon_ids)
+                    engram_layer_fires[bkey] = engram_layer_fires.get(bkey, 0) + 1
                 x, v0 = blk(x, cos, sin, v0, loop_idx=0)
+            self._finalize_engram_fire_check(engram_layer_fires, extra_coda_pass=False)
             return self.final_norm(x)
 
         K = int(num_loops) if num_loops is not None else int(self.config.num_loops)
         K = max(1, min(K, self.config.max_loops))
         for pi, blk in enumerate(self.prelude):
-            if self.has_engram and str(pi) in self.engram_modules:
-                x = self.engram_modules[str(pi)](x, canon_ids)
+            pkey = str(pi)
+            if self.has_engram and pkey in self.engram_modules:
+                x = self.engram_modules[pkey](x, canon_ids)
+                engram_layer_fires[pkey] = engram_layer_fires.get(pkey, 0) + 1
             x, v0 = blk(x, cos, sin, v0, loop_idx=0)
         # Prelude-output Engram runs ONCE per token before core loops (Layer-2 equivalent)
         pre_out_key = str(len(self.prelude))
         if self.has_engram and pre_out_key in self.engram_modules:
             x = self.engram_modules[pre_out_key](x, canon_ids)
+            engram_layer_fires[pre_out_key] = engram_layer_fires.get(pre_out_key, 0) + 1
         x0 = x
         clamp_idx = self.config.loop_clamp_idx
         h = x0
@@ -622,7 +657,9 @@ class SentinelForCausalLM(PreTrainedModel):
             ckey = str(coda_start + ci)
             if self.has_engram and ckey in self.engram_modules:
                 h = self.engram_modules[ckey](h, canon_ids)
+                engram_layer_fires[ckey] = engram_layer_fires.get(ckey, 0) + 1
             h, v0 = blk(h, cos, sin, v0, loop_idx=0)
+        self._finalize_engram_fire_check(engram_layer_fires, extra_coda_pass=False)
         return self.final_norm(h)
 
     def _chunked_ce_loss(
@@ -663,12 +700,15 @@ class SentinelForCausalLM(PreTrainedModel):
         sin: torch.Tensor,
         v0: Optional[torch.Tensor],
         canon_ids: Optional[torch.Tensor] = None,
+        engram_fire_counts: Optional[dict[str, int]] = None,
     ) -> torch.Tensor:
         coda_start = int(self.config.num_hidden_layers) - len(self.coda)
         for ci, blk in enumerate(self.coda):
             ckey = str(coda_start + ci)
             if self.has_engram and canon_ids is not None and ckey in self.engram_modules:
                 h = self.engram_modules[ckey](h, canon_ids)
+                if engram_fire_counts is not None:
+                    engram_fire_counts[ckey] = engram_fire_counts.get(ckey, 0) + 1
             h, v0 = blk(h, cos, sin, v0, loop_idx=0)
         return self.final_norm(h)
 
@@ -738,10 +778,13 @@ class SentinelForCausalLM(PreTrainedModel):
 
             return torch.utils.checkpoint.checkpoint(_fn, h_in, v0_in, use_reentrant=False)
 
+        engram_layer_fires: dict[str, int] = {}
         if not self.is_looped:
             for bi, blk in enumerate(self.layers):
-                if self.has_engram and str(bi) in self.engram_modules:
-                    x = self.engram_modules[str(bi)](x, canon_ids)
+                bkey = str(bi)
+                if self.has_engram and bkey in self.engram_modules:
+                    x = self.engram_modules[bkey](x, canon_ids)
+                    engram_layer_fires[bkey] = engram_layer_fires.get(bkey, 0) + 1
                 if use_ckpt:
                     x, v0 = _ckpt_block_call(blk, bi, 0, 0, x, v0)
                 else:
@@ -751,13 +794,16 @@ class SentinelForCausalLM(PreTrainedModel):
             K = int(req_loops) if req_loops is not None else int(self.config.num_loops)
             K = max(1, min(K, self.config.max_loops))
             for pi, blk in enumerate(self.prelude):
-                if self.has_engram and str(pi) in self.engram_modules:
-                    x = self.engram_modules[str(pi)](x, canon_ids)
+                pkey = str(pi)
+                if self.has_engram and pkey in self.engram_modules:
+                    x = self.engram_modules[pkey](x, canon_ids)
+                    engram_layer_fires[pkey] = engram_layer_fires.get(pkey, 0) + 1
                 x, v0 = blk(x, cos, sin, v0, loop_idx=0, pass_idx=0)
             # Prelude-output Engram runs ONCE per token before core loops (Layer-2 equivalent)
             pre_out_key = str(len(self.prelude))
             if self.has_engram and pre_out_key in self.engram_modules:
                 x = self.engram_modules[pre_out_key](x, canon_ids)
+                engram_layer_fires[pre_out_key] = engram_layer_fires.get(pre_out_key, 0) + 1
             x0 = x
 
             eff_aux = (
@@ -782,9 +828,15 @@ class SentinelForCausalLM(PreTrainedModel):
                     else:
                         h, v0 = blk(h, cos, sin, v0, loop_idx=k_idx, pass_idx=k)
                 if k == eff_aux:
-                    aux_hidden = self._run_coda_hidden(h, cos, sin, v0, canon_ids=canon_ids)
+                    aux_hidden = self._run_coda_hidden(
+                        h, cos, sin, v0, canon_ids=canon_ids, engram_fire_counts=engram_layer_fires
+                    )
 
-            final_hidden = self._run_coda_hidden(h, cos, sin, v0, canon_ids=canon_ids)
+            final_hidden = self._run_coda_hidden(
+                h, cos, sin, v0, canon_ids=canon_ids, engram_fire_counts=engram_layer_fires
+            )
+
+        self._finalize_engram_fire_check(engram_layer_fires, extra_coda_pass=(aux_hidden is not None))
 
         if chunked_loss and labels is not None:
             loss_main = self._chunked_ce_loss(final_hidden, labels, chunk_tokens=loss_chunk_tokens)

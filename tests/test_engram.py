@@ -345,3 +345,118 @@ def test_engram_e2e_early_kill_gate_hf_reload_and_resume_cpu(tmp_path: Path) -> 
     assert s2["stopped_early"] is False and s2["final_step"] == 4 and s2["final_tokens"] == 256
     assert (out_dir / "hf_final" / "engram.py").exists()
     assert (out_dir / "hf_final" / "model.safetensors").exists()
+
+
+def test_c1b_looped_engram_flops_w0_parity_and_exact_2x_fire_assertion() -> None:
+    """Claude #405 / #414 C1b pre-flight guard:
+    1. 91m C1b (2+8x3+2, engram_layers=[2,10], 100M table) has active FLOPs/tok <= 1.92x D-M
+       (~1.9135x D-M, +0.699% vs L-M) and BIT-IDENTICAL W_0(42) backbone weights (`1803b3da448fc48f`) to L-M s42!
+    2. Runtime counter & assertion strictly enforces `engram_fires == 2` (`{"2": 1, "10": 1}`) in eval (K=1..5),
+       `encode_hidden`, and train (`aux_loop_idx=-1`), and `3` (`{"2": 1, "10": 2}`) only when `aux_loop_weight > 0`.
+    """
+    # 1. Exact 91m C1b FLOP ratio & bit-identical W_0(42) parity vs L-M s42
+    torch.manual_seed(42)
+    cfg_dm = m1_train.build_sentinel_config(preset_name="91m", seq_len=1024, num_loops=1)
+    m_dm = SentinelForCausalLM(cfg_dm)
+    fl_dm = m1_train.compute_model_flops_per_token(m_dm, seq_len=1024)
+
+    torch.manual_seed(42)
+    cfg_lm = m1_train.build_sentinel_config(
+        preset_name="91m", seq_len=1024, num_loops=3, num_prelude=2, num_coda=2
+    )
+    m_lm = SentinelForCausalLM(cfg_lm)
+    fl_lm = m1_train.compute_model_flops_per_token(m_lm, seq_len=1024)
+    sha_lm_w0 = m1_train.compute_model_weights_sha256(m_lm)
+
+    torch.manual_seed(42)
+    cfg_c1b = m1_train.build_sentinel_config(
+        preset_name="91m",
+        seq_len=1024,
+        num_loops=3,
+        num_prelude=2,
+        num_coda=2,
+        engram_layers="2,10",
+        engram_table_params=100_000_000,
+    )
+    m_c1b = SentinelForCausalLM(cfg_c1b)
+    fl_c1b = m1_train.compute_model_flops_per_token(m_c1b, seq_len=1024)
+    sha_c1b_bb = m1_train.compute_backbone_weights_sha256(m_c1b)
+
+    assert sha_lm_w0.startswith("1803b3da448fc48f"), f"Unexpected L-M W_0(42): {sha_lm_w0[:16]}"
+    assert sha_c1b_bb == sha_lm_w0, f"C1b W_0(42) backbone mismatch: {sha_c1b_bb[:16]} vs {sha_lm_w0[:16]}"
+
+    ratio_vs_dm = fl_c1b["flops_per_token"] / fl_dm["flops_per_token"]
+    ratio_vs_lm = fl_c1b["flops_per_token"] / fl_lm["flops_per_token"]
+    assert ratio_vs_dm <= 1.92, f"C1b FLOPs/tok exceeded 1.92x D-M guard: {ratio_vs_dm:.4f}x"
+    assert ratio_vs_lm <= 1.01, f"C1b FLOPs overhead over L-M exceeded 1%: {ratio_vs_lm:.4f}x"
+
+    # 2. Fast tiny 2+8x3+2 runtime fire-count verification across eval (K=1..5), encode_hidden, and train
+    torch.manual_seed(42)
+    cfg_tiny = SentinelConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=12,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_loops=3,
+        num_prelude_layers=2,
+        num_coda_layers=2,
+        num_experts=0,
+        num_experts_per_tok=0,
+        engram_layers=[2, 10],
+        engram_table_params=20_000,
+        engram_num_heads=4,
+        engram_d_head=16,
+    )
+    m_tiny = SentinelForCausalLM(cfg_tiny)
+    x = torch.randint(1, 128, (2, 16), dtype=torch.long)
+
+    # Eval at K=1, 2, 3, 4, 5 MUST fire Engram strictly 2x (once at prelude-out 2, once at coda 10)
+    m_tiny.eval()
+    with torch.no_grad():
+        for k_eval in (1, 2, 3, 4, 5):
+            _ = m_tiny(input_ids=x, num_loops=k_eval)
+            assert m_tiny.last_forward_engram_fires == 2
+            assert m_tiny.last_forward_engram_layer_fires == {"2": 1, "10": 1}
+        _ = m_tiny.encode_hidden(input_ids=x, num_loops=3)
+        assert m_tiny.last_forward_engram_fires == 2
+        assert m_tiny.last_forward_engram_layer_fires == {"2": 1, "10": 1}
+
+    # Train with exact L-M config (aux_loop_idx=-1, aux_loop_weight=0.0) MUST fire strictly 2x!
+    m_tiny.train()
+    out_tr = m_tiny(input_ids=x, labels=x, aux_loop_idx=-1)
+    assert out_tr.loss is not None and torch.isfinite(out_tr.loss)
+    assert m_tiny.last_forward_engram_fires == 2
+    assert m_tiny.last_forward_engram_layer_fires == {"2": 1, "10": 1}
+
+    # Explicit aux_loop_weight > 0 & aux_loop_idx=1 fires coda Engram once on aux_hidden + once on final -> 3x (still 0x in core)
+    m_tiny.config.aux_loop_weight = 0.25
+    out_aux = m_tiny(input_ids=x, labels=x, aux_loop_idx=1)
+    assert out_aux.loss is not None and torch.isfinite(out_aux.loss)
+    assert m_tiny.last_forward_engram_fires == 3
+    assert m_tiny.last_forward_engram_layer_fires == {"2": 1, "10": 2}
+
+    # Runtime guard MUST raise RuntimeError if fire count mismatches
+    with pytest.raises(RuntimeError, match="fire-count violation"):
+        m_tiny._finalize_engram_fire_check({"2": 3, "10": 1}, extra_coda_pass=False)
+
+    # Core-interior indices (e.g. [3, 10] and [9, 10]) MUST be rejected at construction
+    for bad_layers in ([3, 10], [9, 10]):
+        cfg_bad = SentinelConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=12,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            num_loops=3,
+            num_prelude_layers=2,
+            num_coda_layers=2,
+            num_experts=0,
+            num_experts_per_tok=0,
+            engram_layers=bad_layers,
+            engram_table_params=20_000,
+        )
+        with pytest.raises(ValueError, match="ONCE per token"):
+            SentinelForCausalLM(cfg_bad)
