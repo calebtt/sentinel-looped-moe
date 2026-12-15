@@ -57,6 +57,13 @@ class SentinelConfig(PretrainedConfig):
         shared_intermediate_size: int = 640,
         moe_bias_lr: float = 1e-3,
         moe_in_prelude_coda: bool = False,
+        # DeepSeek Engram O(1) N-gram conditional memory parameters (arXiv:2601.07372)
+        engram_layers: list[int] | None = None,
+        engram_table_params: int = 100_000_000,
+        engram_num_heads: int = 8,
+        engram_d_head: int = 32,
+        engram_max_ngram: int = 3,
+        engram_conv_kernel: int = 4,
         initializer_range: float = 0.02,
         bos_token_id: int = 0,
         eos_token_id: int = 0,
@@ -88,6 +95,12 @@ class SentinelConfig(PretrainedConfig):
         self.shared_intermediate_size = int(shared_intermediate_size)
         self.moe_bias_lr = float(moe_bias_lr)
         self.moe_in_prelude_coda = bool(moe_in_prelude_coda)
+        self.engram_layers = [int(i) for i in engram_layers] if engram_layers else []
+        self.engram_table_params = int(engram_table_params)
+        self.engram_num_heads = int(engram_num_heads)
+        self.engram_d_head = int(engram_d_head)
+        self.engram_max_ngram = int(engram_max_ngram)
+        self.engram_conv_kernel = int(engram_conv_kernel)
         self.initializer_range = float(initializer_range)
         super().__init__(
             tie_word_embeddings=tie_word_embeddings,

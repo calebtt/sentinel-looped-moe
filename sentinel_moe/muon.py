@@ -110,25 +110,37 @@ def build_muon_adamw_optimizers(
     lr_adam: float = 1.5e-3,
     weight_decay: float = 0.1,
     router_lr_scale: float | None = None,
+    engram_lr_mult: float = 5.0,
     muon_use_bf16: bool | None = None,
 ) -> tuple[MuonNS5, torch.optim.AdamW]:
     """Partition model parameters into 2D/3D hidden matrices (Muon NS-5) vs rest (AdamW).
 
-    When `router_lr_scale` is `None` (default), router weights stay in the standard `decay` AdamW group
-    for full checkpoint backward-compatibility. Pass a float (e.g. `0.3`) to place routers in a dedicated
-    `"router"` group with `lr_scale` metadata and initial `weight_decay=0.0`. External LR schedulers
-    should multiply by `group.get("lr_scale", 1.0)` and restore `weight_decay` on the `"router"` group
-    after warmup if desired.
+    Engram routing (DeepSeek arXiv:2601.07372):
+      - `engram_table` (sparse N-gram embedding tables): dedicated AdamW group with `wd=0.0`
+        and `lr = engram_lr_mult * lr_adam` (default `5.0x`, `lr_scale=engram_lr_mult`).
+      - `engram_modules.*.w_k` / `w_v` (dense 2D projections): AdamW `decay` group (`wd=weight_decay`).
+      - `engram_modules.*.conv` / `norm_*`: AdamW `nodecay` group (`wd=0.0`).
+      - Backbone 2D/3D matrices stay in Muon NS-5 untouched.
     """
     muon_params = []
     adam_decay = []
     adam_router = []
     adam_nodecay = []
+    adam_engram_table = []
     seen: set[int] = set()
     for name, p in model.named_parameters():
         if not p.requires_grad or id(p) in seen or "expert_bias" in name:
             continue
         seen.add(id(p))
+        if "engram_modules" in name:
+            if "engram_table" in name:
+                adam_engram_table.append(p)
+            elif name.endswith(".w_k.weight") or name.endswith(".w_v.weight"):
+                adam_decay.append(p)
+            else:
+                adam_nodecay.append(p)
+            continue
+
         is_emb_or_head = (
             ("embed" in name)
             or ("lm_head" in name)
@@ -172,6 +184,16 @@ def build_muon_adamw_optimizers(
                 "lr": lr_adam * float(router_lr_scale),
                 "lr_scale": float(router_lr_scale),
                 "group_name": "router",
+            }
+        )
+    if adam_engram_table:
+        adam_groups.append(
+            {
+                "params": adam_engram_table,
+                "weight_decay": 0.0,
+                "lr": lr_adam * float(engram_lr_mult),
+                "lr_scale": float(engram_lr_mult),
+                "group_name": "engram_table",
             }
         )
     opt_adam = torch.optim.AdamW(

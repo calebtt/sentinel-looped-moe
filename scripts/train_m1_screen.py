@@ -42,7 +42,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sentinel_moe import SentinelConfig, SentinelForCausalLM, SentinelMoE, build_muon_adamw_optimizers  # noqa: E402
+from sentinel_moe import (  # noqa: E402
+    SentinelConfig,
+    SentinelForCausalLM,
+    SentinelMoE,
+    build_canonical_lut,
+    build_muon_adamw_optimizers,
+)
 
 PRESETS: dict[str, dict[str, int]] = {
     "tiny": {
@@ -75,6 +81,9 @@ LEGACY_RESUME_DEFAULTS: dict[str, Any] = {
     "max_loops": 8,
     "loop_clamp_idx": 3,
     "override_config_json": None,
+    "engram_layers": [],
+    "engram_table_params": 100_000_000,
+    "engram_lr_mult": 5.0,
 }
 
 RESUME_STRICT_KEYS: tuple[str, ...] = (
@@ -108,6 +117,9 @@ RESUME_STRICT_KEYS: tuple[str, ...] = (
     "max_loops",
     "loop_clamp_idx",
     "override_config_json",
+    "engram_layers",
+    "engram_table_params",
+    "engram_lr_mult",
 )
 RESUME_CONFIG_KEYS: tuple[str, ...] = RESUME_STRICT_KEYS
 
@@ -133,6 +145,18 @@ def parse_config_overrides(override_spec: str | None) -> tuple[dict[str, Any], s
     return parsed, json.dumps(parsed, sort_keys=True)
 
 
+def parse_engram_layers(spec: str | list[int] | None) -> list[int]:
+    """Parse comma-separated Engram layer indices (e.g. '2,6' -> [2, 6]; '' -> [])."""
+    if spec is None:
+        return []
+    if isinstance(spec, list):
+        return [int(x) for x in spec]
+    raw = spec.strip()
+    if not raw:
+        return []
+    return [int(tok.strip()) for tok in raw.split(",") if tok.strip()]
+
+
 def build_sentinel_config(
     preset_name: str,
     seq_len: int,
@@ -143,9 +167,15 @@ def build_sentinel_config(
     num_coda: int | None = None,
     max_loops: int = 8,
     loop_clamp_idx: int | None = None,
+    engram_layers: str | list[int] | None = None,
+    engram_table_params: int = 100_000_000,
+    engram_num_heads: int = 8,
+    engram_d_head: int = 32,
+    engram_max_ngram: int = 3,
+    engram_conv_kernel: int = 4,
     config_overrides: dict[str, Any] | None = None,
 ) -> SentinelConfig:
-    """Build and validate a dense or looped SentinelConfig from a preset + CLI loop flags."""
+    """Build and validate a dense or looped SentinelConfig from a preset + CLI loop/Engram flags."""
     if preset_name not in PRESETS:
         raise ValueError(f"Unknown preset {preset_name!r}; choose from {sorted(PRESETS.keys())}")
     preset = PRESETS[preset_name]
@@ -163,6 +193,8 @@ def build_sentinel_config(
     else:
         eff_clamp = int(loop_clamp_idx)
 
+    eff_engram_layers = parse_engram_layers(engram_layers)
+
     cfg_kwargs: dict[str, Any] = dict(
         vocab_size=int(vocab_size),
         hidden_size=preset["hidden_size"],
@@ -179,6 +211,12 @@ def build_sentinel_config(
         loop_clamp_idx=eff_clamp,
         num_experts=0,
         num_experts_per_tok=0,
+        engram_layers=eff_engram_layers,
+        engram_table_params=int(engram_table_params),
+        engram_num_heads=int(engram_num_heads),
+        engram_d_head=int(engram_d_head),
+        engram_max_ngram=int(engram_max_ngram),
+        engram_conv_kernel=int(engram_conv_kernel),
         bos_token_id=int(eos_token_id),
         eos_token_id=int(eos_token_id),
         pad_token_id=int(eos_token_id),
@@ -279,8 +317,28 @@ def _block_active_matmul_params(blk: torch.nn.Module) -> int:
     return int(n)
 
 
-def compute_model_flops_per_token(model: SentinelForCausalLM, seq_len: int) -> dict[str, int]:
-    """Estimate training FLOPs/token (fwd+bwd) for trained K: matmul (prelude + K*core + coda + lm_head) + causal SDPA.
+def compute_backbone_weights_sha256(model: torch.nn.Module) -> str:
+    """Compute SHA-256 digest of all non-Engram backbone parameters (verifies W_0 parity with D-M)."""
+    h = hashlib.sha256()
+    seen: set[int] = set()
+    for name, param in sorted(model.named_parameters(), key=lambda kv: kv[0]):
+        if "engram_modules" in name or id(param) in seen:
+            continue
+        seen.add(id(param))
+        t = param.detach().to(device="cpu").contiguous()
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(tuple(t.shape)).encode("ascii"))
+        h.update(b"\0")
+        h.update(str(t.dtype).encode("ascii"))
+        h.update(b"\0")
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def compute_model_flops_per_token(model: SentinelForCausalLM, seq_len: int) -> dict[str, int | float]:
+    """Estimate training FLOPs/token (fwd+bwd) for trained K: matmul (prelude + K*core + coda + engram + lm_head) + causal SDPA.
 
     Follows the standard transformer approximation (`6 * N_eff + 6 * L_eff * D * seq_len`); omits
     elementwise ops (RMSNorm, RoPE, softmax, loop_emb additions) and reflects trained `config.num_loops` only.
@@ -295,18 +353,37 @@ def compute_model_flops_per_token(model: SentinelForCausalLM, seq_len: int) -> d
     else:
         effective_layers = len(model.layers)
         effective_block_params = sum(_block_active_matmul_params(b) for b in model.layers)
+
+    engram_active_params = 0
+    engram_sparse_params = 0
+    engram_dense_params = 0
+    if getattr(model, "has_engram", False) and model.engram_modules is not None:
+        for em in model.engram_modules.values():
+            engram_active_params += em.active_matmul_params()
+            engram_sparse_params += em.sparse_param_count
+            engram_dense_params += em.dense_param_count
+
     # lm_head executes a full [D, V] matmul per token even when tied to embed_tokens
     lm_head_params = int(model.lm_head.weight.numel())
-    effective_params = int(effective_block_params + lm_head_params)
+    backbone_effective_params = int(effective_block_params + lm_head_params)
+    effective_params = int(backbone_effective_params + engram_active_params)
     flops_matmul = 6 * effective_params
+    flops_engram = 6 * engram_active_params
     # Causal SDPA (QK^T + AV over lower triangle): 2 * seq_len * D fwd FLOPs/tok -> 6 * seq_len * D fwd+bwd per layer
     flops_attn = 6 * int(effective_layers) * int(model.config.hidden_size) * int(seq_len)
+    backbone_total_flops = 6 * backbone_effective_params + flops_attn
+    total_flops = flops_matmul + flops_attn
     return {
         "effective_layers": int(effective_layers),
         "effective_params": effective_params,
+        "engram_active_params": int(engram_active_params),
+        "engram_sparse_params": int(engram_sparse_params),
+        "engram_dense_params": int(engram_dense_params),
         "flops_per_token_matmul": int(flops_matmul),
         "flops_per_token_attn": int(flops_attn),
-        "flops_per_token": int(flops_matmul + flops_attn),
+        "flops_per_token_engram": int(flops_engram),
+        "flops_per_token": int(total_flops),
+        "engram_flops_overhead_pct": round(100.0 * flops_engram / max(backbone_total_flops, 1), 3),
     }
 
 
@@ -580,7 +657,7 @@ def export_hf_checkpoint(raw_model: SentinelForCausalLM, tok, out_dir: Path) -> 
         raw_model.save_pretrained(tmp_dir, safe_serialization=True)
         tok.save_pretrained(tmp_dir)
         pkg_dir = REPO_ROOT / "sentinel_moe"
-        for fname in ("configuration_sentinel.py", "modeling_sentinel.py"):
+        for fname in ("configuration_sentinel.py", "engram.py", "modeling_sentinel.py"):
             shutil.copy2(pkg_dir / fname, tmp_dir / fname)
         if out_dir.exists():
             backup_dir = out_dir.parent / f".{out_dir.name}.old.{os.getpid()}"
@@ -650,6 +727,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Optional JSON object string (or path to JSON file) overriding SentinelConfig fields",
+    )
+    ap.add_argument(
+        "--engram-layers",
+        type=str,
+        default="",
+        help="Comma-separated layer indices for DeepSeek Engram N-gram memory (e.g. '2,6' for C1 dense, '2' for C1b looped; '' disables)",
+    )
+    ap.add_argument(
+        "--engram-table-params",
+        type=int,
+        default=100_000_000,
+        help="Total sparse Engram embedding table parameters across all --engram-layers (default 100M)",
+    )
+    ap.add_argument(
+        "--engram-lr-mult",
+        type=float,
+        default=5.0,
+        help="AdamW LR multiplier for sparse Engram embedding tables vs --lr-adam (DeepSeek 2601.07372 default: 5.0)",
+    )
+    ap.add_argument("--engram-num-heads", type=int, default=8, help="Engram hash heads per N-gram order (default 8)")
+    ap.add_argument("--engram-d-head", type=int, default=32, help="Engram embedding dim per head (default 32 -> d_mem=512)")
+    ap.add_argument("--engram-max-ngram", type=int, default=3, help="Max Engram suffix N-gram order (default 3 -> 2&3-grams)")
+    ap.add_argument("--engram-conv-kernel", type=int, default=4, help="Engram causal depthwise Conv1D kernel size (default 4)")
+    ap.add_argument(
+        "--early-ckpt-tokens",
+        type=int,
+        default=0,
+        help="Optional early kill-gate token mark (e.g. 500000000 for 0.5B C1 gate) exporting hf_early_<N>m + holdout eval",
+    )
+    ap.add_argument(
+        "--stop-at-early-ckpt",
+        action="store_true",
+        help="Stop cleanly after exporting & saving resumable checkpoint at --early-ckpt-tokens",
     )
     ap.add_argument("--tokenizer", default="calebt9990/sentinel-looped-moe-222m-a70m")
     ap.add_argument("--gpu", type=int, default=0, help="Logical CUDA GPU index (CUDA_DEVICE_ORDER=PCI_BUS_ID)")
@@ -785,18 +895,35 @@ def main(argv: list[str] | None = None) -> None:
         num_coda=args.num_coda,
         max_loops=args.max_loops,
         loop_clamp_idx=args.loop_clamp_idx,
+        engram_layers=args.engram_layers,
+        engram_table_params=args.engram_table_params,
+        engram_num_heads=args.engram_num_heads,
+        engram_d_head=args.engram_d_head,
+        engram_max_ngram=args.engram_max_ngram,
+        engram_conv_kernel=args.engram_conv_kernel,
         config_overrides=config_overrides,
     )
     raw_model = SentinelForCausalLM(cfg).to(device)
+    engram_canon_stats: dict[str, Any] | None = None
+    if raw_model.has_engram:
+        canon_lut, engram_canon_stats = build_canonical_lut(tok, vocab_size=vocab_size)
+        raw_model.set_engram_canonical_lut(canon_lut)
     init_weight_sha256 = compute_model_weights_sha256(raw_model)
+    backbone_init_weight_sha256 = compute_backbone_weights_sha256(raw_model)
     unique_params = count_unique_params(raw_model)
     n_params = unique_params
     n_nonemb = unique_params - raw_model.embed_tokens.weight.numel()
     flops_info = compute_model_flops_per_token(raw_model, args.seq_len)
+    backbone_params = unique_params - int(flops_info["engram_sparse_params"]) - int(flops_info["engram_dense_params"])
     n_core_layers = (
         int(cfg.num_hidden_layers - cfg.num_prelude_layers - cfg.num_coda_layers)
         if cfg.num_loops > 1
         else int(cfg.num_hidden_layers)
+    )
+    early_ckpt_step = (
+        max(1, args.early_ckpt_tokens // args.global_batch_tokens)
+        if args.early_ckpt_tokens > 0
+        else 0
     )
 
     # IEEE fp32 Newton-Schulz (`muon_use_bf16=False`, `allow_tf32=False`) on all hardware
@@ -805,6 +932,7 @@ def main(argv: list[str] | None = None) -> None:
         lr_muon=args.lr_muon,
         lr_adam=args.lr_adam,
         weight_decay=args.weight_decay,
+        engram_lr_mult=args.engram_lr_mult,
         muon_use_bf16=False,
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
@@ -818,6 +946,9 @@ def main(argv: list[str] | None = None) -> None:
         "tokenizer": args.tokenizer,
         "params_total": n_params,
         "unique_params": unique_params,
+        "backbone_params": backbone_params,
+        "engram_sparse_params": int(flops_info["engram_sparse_params"]),
+        "engram_dense_params": int(flops_info["engram_dense_params"]),
         "params_nonemb": n_nonemb,
         "num_loops": int(cfg.num_loops),
         "num_prelude_layers": int(cfg.num_prelude_layers),
@@ -825,13 +956,22 @@ def main(argv: list[str] | None = None) -> None:
         "num_coda_layers": int(cfg.num_coda_layers),
         "max_loops": int(cfg.max_loops),
         "loop_clamp_idx": cfg.loop_clamp_idx,
+        "engram_layers": list(cfg.engram_layers),
+        "engram_table_params": int(cfg.engram_table_params),
+        "engram_lr_mult": float(args.engram_lr_mult),
+        "engram_canon_stats": engram_canon_stats,
         "override_config_json": canonical_override_json,
         "effective_layers": flops_info["effective_layers"],
         "effective_params": flops_info["effective_params"],
         "flops_per_token": flops_info["flops_per_token"],
         "flops_per_token_matmul": flops_info["flops_per_token_matmul"],
         "flops_per_token_attn": flops_info["flops_per_token_attn"],
+        "flops_per_token_engram": flops_info["flops_per_token_engram"],
+        "engram_flops_overhead_pct": flops_info["engram_flops_overhead_pct"],
         "init_weight_sha256": init_weight_sha256,
+        "backbone_init_weight_sha256": backbone_init_weight_sha256,
+        "early_ckpt_step": int(early_ckpt_step),
+        "early_ckpt_tokens": int(early_ckpt_step * args.global_batch_tokens),
         "gpu_idx": args.gpu,
         "gpu_name": gpu_name,
         "amp_dtype": amp_label,
@@ -866,6 +1006,7 @@ def main(argv: list[str] | None = None) -> None:
     skipped_steps = 0
     best_val_bpb = float("inf")
     prev_elapsed_s = 0.0
+    stopped_early = False
     metrics_path = args.out_dir / "metrics.jsonl"
     if args.resume and ckpt_latest.exists():
         ckpt = torch.load(ckpt_latest, map_location="cpu", weights_only=False)
@@ -1019,7 +1160,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             t_log = time.perf_counter()
 
-        if step_num % args.save_interval == 0 or step_num == total_steps:
+        if step_num % args.save_interval == 0 or step_num == total_steps or (early_ckpt_step > 0 and step_num == early_ckpt_step):
             payload = {
                 "step": step_num,
                 "tokens_seen": tokens_seen,
@@ -1036,17 +1177,50 @@ def main(argv: list[str] | None = None) -> None:
             }
             atomic_torch_save(payload, ckpt_latest)
 
+        if early_ckpt_step > 0 and step_num == early_ckpt_step:
+            early_m = round(tokens_seen / 1_000_000)
+            early_dir = args.out_dir / f"hf_early_{early_m}m"
+            if val_mm is not None and (step_num % args.eval_interval != 0):
+                val_loss, val_bpb = eval_holdout_bpb(
+                    raw_model, val_mm, eff_val_seqs, args.seq_len, val_total_bytes, device
+                )
+                best_val_bpb = min(best_val_bpb, val_bpb)
+                rec = {
+                    "step": step_num,
+                    "tokens": tokens_seen,
+                    "val_loss": round(val_loss, 5),
+                    "val_bpb": round(val_bpb, 5),
+                    "best_val_bpb": round(best_val_bpb, 5),
+                    "early_ckpt": True,
+                }
+                with open(metrics_path, "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+                print(
+                    f"  [EARLY-GATE {args.arm} @{step_num}] tok={tokens_seen/1e9:.3f}B | "
+                    f"holdout_loss={val_loss:.4f} | holdout_bpb={val_bpb:.5f}",
+                    flush=True,
+                )
+            export_hf_checkpoint(raw_model, tok, early_dir)
+            print(f"[ckpt] saved early kill-gate HF checkpoint -> {early_dir}", flush=True)
+            t_log = time.perf_counter()
+            if args.stop_at_early_ckpt:
+                stopped_early = True
+                print(f"[stop-at-early-ckpt] stopping cleanly at {tokens_seen/1e9:.3f}B tokens.", flush=True)
+                break
+
     hf_final = args.out_dir / "hf_final"
-    export_hf_checkpoint(raw_model, tok, hf_final)
+    if not stopped_early:
+        export_hf_checkpoint(raw_model, tok, hf_final)
     total_elapsed_s = prev_elapsed_s + (time.perf_counter() - t_run)
     summary = {
         **meta,
-        "final_step": total_steps,
+        "final_step": step_num if total_steps > start_step else start_step,
         "final_tokens": tokens_seen,
+        "stopped_early": stopped_early,
         "skipped_steps": skipped_steps,
         "best_val_bpb": round(best_val_bpb, 5) if math.isfinite(best_val_bpb) else None,
         "total_elapsed_h": round(total_elapsed_s / 3600.0, 3),
-        "hf_final": str(hf_final),
+        "hf_final": str(hf_final) if not stopped_early else None,
     }
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(f"[DONE {args.arm}] {tokens_seen/1e9:.3f}B tok in {summary['total_elapsed_h']:.2f}h -> {hf_final}", flush=True)

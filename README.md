@@ -88,9 +88,54 @@ To separate organic domain data from recurrent depth at fixed parameter count, w
 | `L-M` (Looped `K=3`, `1.90×` FLOPs, Mix) | **`57.54 ± 0.10`** | **`0.33315`** | `43.29 ± 0.31` | `29.52 ± 0.38` | `0.02613` | `0.09669` | **`1.08968`** |
 | *`P2` (Dense `300M` Anneal — **FAIL**)* | `48.70 ± 1.74` | `0.21644` | `43.45 ± 0.13` | `27.73 ± 0.76` | `0.02522` | `0.10545` | `1.13272` |
 
-**Honest Phase-2 takeaways (all caveats attached):**
-- **Organic domain mix drives in-context retrieval & pattern induction (`v1b`):** On the format-neutral `ProcGen-ICL v1b` probe (`scripts/procgen_icl.py`, zero `\n\n`/`->`/`=`/`[]`), `iqmix_v1` lifts non-math accuracy by **`+13.34 ± 0.46pp`** (`D-M − D-W`), with `K=3` looping (`1.90×` training & inference FLOPs) adding `+4.78 ± 0.30pp` on mix vs `+0.96 ± 0.64pp` on web — an ordinal interaction `I = +3.82pp` (`+4.76 / +2.88`; paired-seed SE `±0.94pp`, conservative 4-cell SE `±2.03pp`; paired item-level bootstrap 95% CI `[+1.68, +5.92]`, `p = 0.0008`, noting finite-item vs seed uncertainty) and continuous margin `I` of `+0.06293` (`v1b`) / `+0.06540 ± 0.00020` (`v1`). Seed-level uncertainty dominates (conservative 4-cell SE gives `1.9σ`); with `n = 2` seeds the interaction is suggestive, not established. Per-parameter parity is exact; **iso-FLOP parity is untested**.
-- **What did NOT work or replicate:** `D-M` swaps `kv_lookup` / `list_ops` across seeds (`56.4/61.0` vs `72.8/46.2`) while `L-M` holds both (`77.0/58.2` & `73.2/64.2`), so `I_kv = +7.5 ± 15.7pp` flipped sign (no replicated `kv_lookup` circuit); `p_hop` remains dead at chance (`26.5%`) through `410M`; `L-M` matches `D-W` on `LAMBADA` (`+0.26pp` is noise), **does NOT rescue `CSQA` (`-0.0283` vs `D-W`, identical to `D-M`'s `-0.0275`)**, and trails on `core7` (`L-W 44.48% > D-W 43.81% > L-M 43.29%`); evaluating `L-M` at `K=4` drops **`-10.76pp`** (no test-time depth extrapolation); FineWeb's stripped `\n\n` (`187,187`) tokens caused apparent prose Pile-BPB gains that flip sign to `+0.014`..`+0.029` when masked; and `P2` (`300M`-tok anneal) kept `~70%` of `v1b` (`48.70%`) but **failed** its `CSQA`/`LAMBADA`/`core7` gates. Dual pre-registered audit scorecards split accordingly: **4/4 composite gates PASS**, **strict mechanism + CSQA-rescue gates FAIL**.
+- **Honest Phase-2 takeaways (all caveats attached):**
+  - **Organic domain mix drives in-context retrieval & pattern induction (`v1b`):** On the format-neutral `ProcGen-ICL v1b` probe (`scripts/procgen_icl.py`, zero `\n\n`/`->`/`=`/`[]`), `iqmix_v1` lifts non-math accuracy by **`+13.34 ± 0.46pp`** (`D-M − D-W`), with `K=3` looping (`1.90×` training & inference FLOPs) adding `+4.78 ± 0.30pp` on mix vs `+0.96 ± 0.64pp` on web — an ordinal interaction `I = +3.82pp` (`+4.76 / +2.88`; paired-seed SE `±0.94pp`, conservative 4-cell SE `±2.03pp`; paired item-level bootstrap 95% CI `[+1.68, +5.92]`, `p = 0.0008`, noting finite-item vs seed uncertainty) and continuous margin `I` of `+0.06293` (`v1b`) / `+0.06540 ± 0.00020` (`v1`). Seed-level uncertainty dominates (conservative 4-cell SE gives `1.9σ`); with `n = 2` seeds the interaction is suggestive, not established. Per-parameter parity is exact; **iso-FLOP parity is untested**.
+  - **What did NOT work or replicate:** `D-M` swaps `kv_lookup` / `list_ops` across seeds (`56.4/61.0` vs `72.8/46.2`) while `L-M` holds both (`77.0/58.2` & `73.2/64.2`), so `I_kv = +7.5 ± 15.7pp` flipped sign (no replicated `kv_lookup` circuit); `p_hop` remains dead at chance (`26.5%`) through `410M`; `L-M` matches `D-W` on `LAMBADA` (`+0.26pp` is noise), **does NOT rescue `CSQA` (`-0.0283` vs `D-W`, identical to `D-M`'s `-0.0275`)**, and trails on `core7` (`L-W 44.48% > D-W 43.81% > L-M 43.29%`); evaluating `L-M` at `K=4` drops **`-10.76pp`** (no test-time depth extrapolation); FineWeb's stripped `\n\n` (`187,187`) tokens caused apparent prose Pile-BPB gains that flip sign to `+0.014`..`+0.029` when masked; and `P2` (`300M`-tok anneal) kept `~70%` of `v1b` (`48.70%`) but **failed** its `CSQA`/`LAMBADA`/`core7` gates. Dual pre-registered audit scorecards split accordingly: **4/4 composite gates PASS**, **strict mechanism + CSQA-rescue gates FAIL**.
+
+---
+
+## Stage C1: 2-Seed Replicated DeepSeek Engram (`O(1)` Conditional Memory)
+
+To test whether `O(1)` sparse N-gram conditional memory ([`sentinel_moe/engram.py`](sentinel_moe/engram.py)) relieves small-model capacity pressure without paying looped-depth compute (`1.90×` FLOPs), we trained **2 paired seeds (`s42`, `s137`)** of `iqmix_v1_engram_c1` (`91.27M` bit-identical `W_0(seed)` dense backbone + `100M` sparse canonical N-gram lookup table at `engram_layers=[2, 6]`, **`1.013×` FLOPs**, `2.000B` tokens of `iqmix_v1`, exact IEEE `fp32` evaluation). Full tables and mechanistic diagnostics are in [`docs/C1_ENGRAM_2SEED_REPORT.md`](docs/C1_ENGRAM_2SEED_REPORT.md) and [`docs/C1_DIAGNOSTICS.md`](docs/C1_DIAGNOSTICS.md).
+
+| Model (`2.000B` `iqmix_v1`, 2 Seeds) | FLOPs | FineWeb Holdout BPB ↓ | `Wiki entity_cont` BPB ↓ | `ProcGen-ICL v1b` ↑ | `LAMBADA` ↑ | `core7` (no BoolQ) ↑ | `CSQA` Margin ↑ | `TriviaQA` 4-Choice Acc ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `D-M` (Dense `91.3M`) | `1.000×` | `1.15505` | `1.17180` | `52.76%` | `26.88%` | `42.85%` | `0.09746` | `43.70%` |
+| **`C1 Engram`** (`91.3M` + `100M` sparse) | **`1.013×`** | **`1.13941`** (`-0.01564`) | **`1.12275`** (`-0.04906`) | **`56.38%`** (`+3.62pp`) | **`28.41%`** (`+1.54pp`) | **`43.20%`** (`+0.35pp`) | `0.09846` (`+0.0010`) | `43.40%` (`-0.30pp`) |
+| `L-M` (Looped `K=3`, `91.3M` uniq) | `1.900×` | `1.13880` | `1.15740` | `57.54%` | `29.52%` | `43.30%` | `0.09669` | `43.40%` |
+
+- **What replicated cleanly (`iso-FLOP`):** Across both paired seeds (`s42`/`s137`), `C1 Engram` matches `1.90×`-FLOP looped `L-M` on Holdout BPB (`1.13941` vs `1.13880`) at `1.013×` FLOPs, cuts `Pile-Wiki entity_continuation` BPB by **`-0.04906`** (`60.5%` of the `D-M − D-W` entity tax rescued; `L6` gates **`2.85×`** harder on entities than non-entities), improves `10/10` Pile domains (`Clean8 -0.01372`), and lifts `ProcGen-ICL v1b` by **`+3.62pp`** (`+2.44pp` s42 / `+4.80pp` s137), `LAMBADA` by **`+1.54pp`**, and `core7` by **`+0.35pp`**.
+- **Explicit caveats:** (1) **`+100M` sparse parameters** (`~2.1×` stored RAM) — strictly **iso-FLOP (`1.013×`), NOT iso-param**; (2) **`CSQA` is flat** (`+0.00100`); (3) **`TriviaQA` 4-choice accuracy is flat (`43.40%` vs `43.70%`, `-0.30pp`)** because ~95% of Engram's BPB drop is shared equally with distractors (surface entity fluency, not closed-book QA recall rescue); (4) **`BoolQ` remains collapsed** (`95.8% / 88.3%` pred-yes) and is excluded from `core7`.
+
+---
+
+## Hybrid Text-Diffusion & Latent-Prediction Campaign (`$0` V100 Ledger)
+
+Using frozen/starting `C1 Engram s137` (`1.13920` BPB, weight SHA256 `29069ec8ad198fac`), the exact same `50.1M`-token unseen tail of `iqmix_v1` (`stream_sha = d638f5888ddff8a5`), and `180` decode prompts (`60` FineWeb + `60` Wiki + `60` Pile-Code, `64` tok), we tested `S0 ADS` (zero-AR-tax draft-only LoRA) plus 6 pre-registered architectures/decoders. Full tables and raw JSONs: [`docs/HYBRID_TEXT_DIFFUSION_LEDGER.md`](docs/HYBRID_TEXT_DIFFUSION_LEDGER.md) and [`results/pr7_engram_hybrid/`](results/pr7_engram_hybrid/).
+
+### Zero-AR-Tax `S0 ADS` (`2.22M` Rank-16 Draft LoRA) — Matched Equal-Engineering V100 Table
+
+`S0 ADS` freezes 100% of `C1 s137` (`0.00000` AR BPB tax, bit-identical weight SHA `29069ec8ad198fac`) and achieves **`2.044` greedy / `1.569` sampled `tok/NFE`** (`98.6%` of full-backbone `TiDAR`) with **`180/180` (`100.0%`) `fp32` exact lossless parity** (`99.06%–99.25%` live `fp16` token agreement). However, benchmarking against **matched equal-engineering 1-slot AR baselines** (identical fused QKV, `F.rms_norm`, precomputed RoPE, static KV/Live-Engram buffers) proves that **`91M` V100 wall-clock speedup is `KILL`** once kernel launch overhead is removed:
+
+| Optimization Tier (`180` Prompts × `64` Tok, V100 `fp16` Batch-1) | `AR` Mean/Med `ms/NFE` (`tok/s`) | `ADS` Mean/Med `ms/NFE` (`tok/s`) | Greedy `tok/NFE` | **Greedy Speedup** (Med) | **Sampled `T=1.0` Speedup** | `Δ VRAM` |
+|---|---:|---:|---:|---:|---:|---:|
+| `eager` | `7.766 / 7.775` (`128.8`) | `12.638 / 12.637` (`161.7`) | `2.044` | `1.25×` (`1.26×`) | `0.95×` | `+10.0 MiB` |
+| `fused_inplace` | `3.802 / 3.802` (`263.0`) | `5.965 / 5.967` (`341.4`) | `2.036` | `1.30×` (`1.31×`) | `0.98×` | `+1.5 MiB` |
+| `cudagraph` (`sm_70`) | `2.765 / 2.765` (`361.7`) | `4.461 / 4.463` (`456.5`) | `2.036` | **`1.26×`** (`1.28×`) | **`0.95×`** | `+0.5 MiB` |
+| **`compile` (fastest)** | **`1.679 / 1.680` (`595.6`)** | **`3.897 / 3.895` (`522.6`)** | `2.037` | **`0.88×`** (`0.88×`) | **`0.65×`** | `+0.8 MiB` |
+
+*Equal-engineering verdict (`PASS >= 1.50× greedy & >= 1.20× sampled`; `KILL < 1.30× greedy`): **`KILL` at `91M` on V100.** Comparing `ads_compile` (`522.6 tok/s`) against eager `ar_base` (`128.8 tok/s`) is an unequal launch-overhead comparison and is not a valid speedup claim. `S0 ADS` remains a verified `0.00000`-tax `2.04 tok/NFE` drafter for larger HBM-bandwidth-bound models (`>= 1B`), untested here.*
+
+### Pre-Registered Negative-Results Ledger (Hybrid Diffusion & Latent Prediction)
+
+- **Full-backbone `TiDAR` (`L'=4, α=2.0`, `H0`):** Hit `2.072 tok/NFE`, but paid a real AR tax (`+0.00290` Holdout BPB `1.14475` vs `1.14185`, `-0.72pp` `ProcGen v1b` `57.76%` vs `58.48%`); eager-only speed (`284.0` vs `147.4 tok/s`).
+- **`65`-Slot Path-Causal Tree (`tree_ads` / `tree_mtp`, `H1`) — `KILL`:** Added only `+0.052` greedy `tok/NFE` (`2.096`), hurt sampled `T=1.0` (`1.371` vs `1.569`), and ran slower (`159.9 < 170 tok/s`, `31.6%` pre-draft leaf misses).
+- **`ECAD` Linear Engram Readout (`0.66M` on frozen `E_L2, E_L6`, `H1`) — `KILL`:** Plateaued at `loss = 7.08`, hurt `tok/NFE` by `-0.0353` (`-0.0184` Wiki) with `+20.1%` per-NFE overhead (`130.8 tok/s`).
+- **`Plan-KV` Draft-Conditioned Exact AR (`H2`) — `KILL`:** `plan_mass = 1.60%` (`< 2%` kill bar); `BPB 1.14327 == plan_zeroed (g:=0) 1.14327` to 5 decimals (`+0.00142` vs `ar_ctrl`); `ProcGen v1b` `58.92%` vs `58.96%` zeroed.
+- **`DP-SMC` (`K=4, L=4`, `H3`) — `KILL` on open syntax:** Even with trained `ads_lora_L4.pt`, factorized `L=4` proposals collapsed to `20.0%` Python AST (`11%→20%`) and `17.0%` JSON (`29%→17%`) vs `AR-SMC 78.0% / 95.0%` (`mean Δ = -33.88pp`).
+- **`8×4` Checked Causal Lookahead Beams (`H3`) — Scoped syntax filter on toys only:** Reached `70.0%` Python AST (parse-only, behind `AR-SMC 78.0%`) and `100.0%` JSON (`N=100` from **10 unique templates**, `1.86×` wall-clock vs `AR-SMC 95.0%`). Zero reasoning claim (`ProcGen v1b +2.0pp` and `TriviaQA -2.0pp` are noise; ordinary 8-wide constrained AR beam baseline not yet run).
+- **`DLCM` `J-A` & `J-A v2` (`31.8M` from scratch) — `KILL`:** Deterministic & flow `DLCM` trailed `dense` by `+0.380` / `+0.607` nats (`pos > 64`) with non-monotonic `K=4/8` degradation; fixed `dlcm_v2_unet` (`0.956×` FLOPs) still trailed by `+0.34869` nats.
+- **`LLM-JEPA + SIGReg` `J-B` (`31.8M`, `1.57×` train FLOPs) — `KILL`:** `P(B|A)` NLL (`2.28740`) trailed iso-FLOP NTP (`2.07843`, `+0.20896` nats worse) and iso-token NTP (`2.28091`), with projector partial collapse (`z_std = 0.114`, `jepa_pred R@1 = 0.1%`).
 
 ---
 
@@ -221,19 +266,26 @@ python scripts/procgen_icl.py \
 ```
 sentinel-looped-moe/
 ├── sentinel_moe/
-│   ├── configuration_sentinel.py   # SentinelConfig & SentinelCuratorConfig
-│   ├── modeling_sentinel.py        # SentinelForCausalLM, SentinelCuratorModel, strip_latex_preamble
+│   ├── configuration_sentinel.py   # SentinelConfig & SentinelCuratorConfig (incl. Engram config)
+│   ├── engram.py                   # DeepSeek-style O(1) canonical N-gram conditional memory module
+│   ├── modeling_sentinel.py        # SentinelForCausalLM, SentinelCuratorModel, Engram fire-count guards
 │   └── muon.py                     # Batched 2D/3D Muon NS-5 + AdamW hybrid optimizer (bf16/fp32 safe)
 ├── scripts/
 │   ├── score_corpus.py             # 1-stage / 2-stage cascade corpus curation CLI
-│   ├── train_m1_screen.py          # Controlled M1/Phase-2 dense & looped (2+8xK+2) trainer
+│   ├── train_m1_screen.py          # Controlled M1/Phase-2/C1 Engram dense & looped (2+8xK+2) trainer
 │   ├── eval_m1_screen.py           # Exact IEEE fp32 holdout BPB, lm-eval & K-sweep evaluator
 │   └── procgen_icl.py              # Standalone ProcGen-ICL (v1b/v1) generator & exact fp32 evaluator
 ├── docs/
 │   ├── HYPOTHESES.md               # Grep-able hypothesis ledger (verdict, numbers, why, revisit-when)
 │   ├── PHASE2_RESULTS.md           # QuRater-1.3B comparison, 8-cell 2x2 factorial, controls & P2 anneal
+│   ├── C1_ENGRAM_2SEED_REPORT.md   # Complete 2-seed paired C1 Engram replication report & caveats
+│   ├── C1_DIAGNOSTICS.md           # C1 layer ablations, gate telemetry, occupancy, collision & gold/dist split
+│   ├── HYBRID_TEXT_DIFFUSION_LEDGER.md # Master $0 V100 ledger (H0 TiDAR, H1 S0 ADS/Matched-AR/Tree/ECAD, H2 Plan-KV, H3 Beams/DP-SMC, J-A, J-B)
 │   └── RESEARCH_LOG.md             # Full ablation tables, negative results, curator & OOD audits
+├── results/
+│   └── pr7_engram_hybrid/          # Leak-free raw JSON ledgers for C1 Engram & all H0/H1/H2/H3/J-A/J-B runs
 ├── tests/
+│   ├── test_engram.py              # Engram causality, W0 parity, FLOPs/routing, fire-count & early kill-gate tests
 │   ├── test_smoke.py               # Architecture, MoE, Muon, M1/looped trainer & eval smoke tests
 │   └── test_procgen_icl.py         # ProcGen-ICL v1b format neutrality, determinism, balance & scoring tests
 ├── pyproject.toml

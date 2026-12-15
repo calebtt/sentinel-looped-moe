@@ -1,5 +1,6 @@
 """SentinelLooped-MoE: Recurrent-depth Mixture-of-Experts LMs and Data Curators."""
 from .configuration_sentinel import SentinelConfig, SentinelCuratorConfig
+from .engram import EngramLayer, build_canonical_lut, build_identity_lut, compute_engram_head_primes
 from .modeling_sentinel import (
     SentinelAttention,
     SentinelBlock,
@@ -14,6 +15,10 @@ from .muon import MuonNS5, build_muon_adamw_optimizers, zeropower_via_newtonschu
 __all__ = [
     "SentinelConfig",
     "SentinelCuratorConfig",
+    "EngramLayer",
+    "build_canonical_lut",
+    "build_identity_lut",
+    "compute_engram_head_primes",
     "SentinelAttention",
     "SentinelMLP",
     "SentinelMoE",
